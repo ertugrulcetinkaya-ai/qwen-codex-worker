@@ -972,10 +972,12 @@ async def _parse_chat_completion_stream(
     finish_reason: Any = None
     completion_tokens: Any = None
     first_chunk_ms: int | None = None
+    done_received = False
 
     try:
         async for data in parser.iter_data(response):
             if data.strip() == "[DONE]":
+                done_received = True
                 break
             if first_chunk_ms is None:
                 first_chunk_ms = _elapsed_ms(generation_started)
@@ -997,7 +999,25 @@ async def _parse_chat_completion_stream(
                 completion_tokens = usage.get("completion_tokens")
             choices = payload.get("choices")
             if choices == []:
-                continue
+                empty_usage = payload.get("usage")
+                has_usage = isinstance(empty_usage, Mapping) and any(
+                    isinstance(empty_usage.get(name), int)
+                    and not isinstance(empty_usage.get(name), bool)
+                    and empty_usage[name] >= 0
+                    for name in ("prompt_tokens", "completion_tokens", "total_tokens")
+                )
+                metadata_id = payload.get("id")
+                has_chunk_metadata = (
+                    isinstance(metadata_id, str)
+                    and bool(metadata_id)
+                    and any(name in payload for name in ("object", "created", "model"))
+                )
+                if has_usage or has_chunk_metadata:
+                    continue
+                raise RuntimeError(
+                    f"GENERATION_MALFORMED attempts={attempts} "
+                    f"events={parser.event_count}: missing streamed choice"
+                )
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
                 raise RuntimeError(
                     f"GENERATION_MALFORMED attempts={attempts} events={parser.event_count} "
@@ -1045,6 +1065,18 @@ async def _parse_chat_completion_stream(
                     max_bytes=limits.max_reasoning_bytes,
                     code="GENERATION_REASONING_LIMIT",
                 )
+        if not done_received:
+            _retry_telemetry(
+                operation="generation",
+                method="POST",
+                attempt=attempts,
+                error_kind="unexpected_close",
+                retry=False,
+            )
+            raise RuntimeError(
+                f"GENERATION_UNEXPECTED_CLOSE attempts={attempts} "
+                f"events={parser.event_count}"
+            )
     except StreamLimitError as exc:
         _retry_telemetry(
             operation="generation",

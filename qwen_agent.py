@@ -3934,9 +3934,11 @@ async def _parse_agent_stream(
     prompt_tokens: int | None = None
     total_tokens: int | None = None
     finish_reason: Any = None
+    done_received = False
     try:
         async for data in parser.iter_data(response):
             if data.strip() == "[DONE]":
+                done_received = True
                 break
             try:
                 payload = httpx.Response(200, text=data).json()
@@ -3969,7 +3971,24 @@ async def _parse_agent_stream(
                             total_tokens = count
             choices = payload.get("choices")
             if choices == []:
-                continue
+                usage = payload.get("usage")
+                has_usage = isinstance(usage, dict) and any(
+                    isinstance(usage.get(name), int)
+                    and not isinstance(usage.get(name), bool)
+                    and usage[name] >= 0
+                    for name in ("prompt_tokens", "completion_tokens", "total_tokens")
+                )
+                metadata_id = payload.get("id")
+                has_chunk_metadata = (
+                    isinstance(metadata_id, str)
+                    and bool(metadata_id)
+                    and any(name in payload for name in ("object", "created", "model"))
+                )
+                if has_usage or has_chunk_metadata:
+                    continue
+                raise RuntimeError(
+                    "AGENT_GENERATION_MALFORMED: missing streamed choice"
+                )
             if (
                 not isinstance(choices, list)
                 or not choices
@@ -4017,6 +4036,18 @@ async def _parse_agent_stream(
                     max_bytes=limits.max_reasoning_bytes,
                     code="GENERATION_REASONING_LIMIT",
                 )
+        if not done_received:
+            _retry_telemetry(
+                operation="generation",
+                method="POST",
+                attempt=attempts,
+                error_kind="unexpected_close",
+                retry=False,
+            )
+            raise RuntimeError(
+                f"AGENT_GENERATION_UNEXPECTED_CLOSE attempts={attempts} "
+                f"events={parser.event_count}"
+            )
     except StreamLimitError as exc:
         _retry_telemetry(
             operation="generation",

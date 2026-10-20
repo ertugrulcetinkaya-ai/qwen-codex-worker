@@ -3736,6 +3736,124 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("café", generation.text)
         self.assertEqual(generation.event_count, 2)
 
+    async def test_agent_empty_choices_metadata_and_usage_chunks_are_accepted(self):
+        expected = json.dumps({"action": "done", "summary": "ok"})
+        response = _sse_response(
+            {
+                "choices": [
+                    {"delta": {"content": expected}, "finish_reason": "stop"}
+                ]
+            },
+            {
+                "id": "chunk-id",
+                "object": "chat.completion.chunk",
+                "created": 123,
+                "model": DEFAULT_MODEL,
+                "choices": [],
+            },
+            {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            },
+        )
+        try:
+            generation = await _parse_agent_stream(
+                response,
+                started=asyncio.get_running_loop().time(),
+                attempts=1,
+                http_status=200,
+            )
+        finally:
+            await response.aclose()
+
+        self.assertEqual(generation.text, expected)
+        self.assertEqual(generation.finish_reason, "stop")
+        self.assertEqual(generation.prompt_tokens, 10)
+        self.assertEqual(generation.completion_tokens, 5)
+        self.assertEqual(generation.total_tokens, 15)
+
+    async def test_agent_missing_or_non_array_choices_are_rejected(self):
+        for payload in (
+            {"id": "chunk-id", "usage": {"completion_tokens": 1}},
+            {"choices": None},
+            {"choices": []},
+        ):
+            with self.subTest(payload_keys=sorted(payload)):
+                response = _sse_response(payload)
+                try:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "AGENT_GENERATION_MALFORMED"
+                    ) as raised:
+                        await _parse_agent_stream(
+                            response,
+                            started=asyncio.get_running_loop().time(),
+                            attempts=1,
+                            http_status=200,
+                        )
+                finally:
+                    await response.aclose()
+                self.assertIn("missing streamed choice", str(raised.exception))
+
+    async def test_agent_missing_delta_is_rejected(self):
+        response = _sse_response({"choices": [{"finish_reason": "stop"}]})
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "AGENT_GENERATION_MALFORMED: missing delta"
+            ):
+                await _parse_agent_stream(
+                    response,
+                    started=asyncio.get_running_loop().time(),
+                    attempts=1,
+                    http_status=200,
+                )
+        finally:
+            await response.aclose()
+
+    async def test_agent_invalid_json_is_rejected(self):
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"data: {invalid-json}\n\ndata: [DONE]\n\n",
+        )
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "AGENT_GENERATION_MALFORMED: invalid SSE JSON"
+            ):
+                await _parse_agent_stream(
+                    response,
+                    started=asyncio.get_running_loop().time(),
+                    attempts=1,
+                    http_status=200,
+                )
+        finally:
+            await response.aclose()
+
+    async def test_agent_unexpected_stream_close_is_rejected(self):
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"choices":[{"delta":{"content":"ok"},'
+                b'"finish_reason":"stop"}]}\n\n'
+            ),
+        )
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "AGENT_GENERATION_UNEXPECTED_CLOSE"
+            ):
+                await _parse_agent_stream(
+                    response,
+                    started=asyncio.get_running_loop().time(),
+                    attempts=1,
+                    http_status=200,
+                )
+        finally:
+            await response.aclose()
+
     async def test_agent_output_and_reasoning_are_bounded_during_streaming(self):
         output_response = _sse_response(
             {

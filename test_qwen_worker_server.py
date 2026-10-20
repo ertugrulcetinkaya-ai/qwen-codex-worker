@@ -954,6 +954,89 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             "PATCH",
         )
 
+    async def test_empty_choices_metadata_and_usage_chunks_are_accepted(self):
+        response = _sse_response(
+            {"choices": [{"delta": {"content": "PATCH"}}]},
+            {
+                "id": "chunk-id",
+                "object": "chat.completion.chunk",
+                "created": 123,
+                "model": DEFAULT_MODEL,
+                "choices": [],
+            },
+            {"choices": [], "usage": {"completion_tokens": 7}},
+        )
+        self.assertEqual(
+            await _parse_chat_completion_stream(
+                response,
+                attempts=1,
+                generation_started=asyncio.get_running_loop().time(),
+                headers_ms=0,
+            ),
+            "PATCH",
+        )
+
+    async def test_missing_or_non_array_stream_choices_are_rejected(self):
+        for payload in (
+            {"id": "chunk-id", "usage": {"completion_tokens": 1}},
+            {"choices": None},
+            {"choices": []},
+        ):
+            with self.subTest(payload_keys=sorted(payload)):
+                response = _sse_response(payload)
+                with self.assertRaisesRegex(
+                    RuntimeError, "GENERATION_MALFORMED.*missing streamed choice"
+                ):
+                    await _parse_chat_completion_stream(
+                        response,
+                        attempts=1,
+                        generation_started=asyncio.get_running_loop().time(),
+                        headers_ms=0,
+                    )
+
+    async def test_missing_stream_delta_is_rejected(self):
+        response = _sse_response({"choices": [{"finish_reason": "stop"}]})
+        with self.assertRaisesRegex(
+            RuntimeError, "GENERATION_MALFORMED.*missing delta object"
+        ):
+            await _parse_chat_completion_stream(
+                response,
+                attempts=1,
+                generation_started=asyncio.get_running_loop().time(),
+                headers_ms=0,
+            )
+
+    async def test_invalid_stream_json_is_rejected(self):
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"data: {invalid-json}\n\ndata: [DONE]\n\n",
+        )
+        with self.assertRaisesRegex(RuntimeError, "GENERATION_MALFORMED.*invalid SSE JSON"):
+            await _parse_chat_completion_stream(
+                response,
+                attempts=1,
+                generation_started=asyncio.get_running_loop().time(),
+                headers_ms=0,
+            )
+
+    async def test_unexpected_stream_close_is_rejected(self):
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"choices":[{"delta":{"content":"ok"},'
+                b'"finish_reason":"stop"}]}\n\n'
+            ),
+        )
+        with self.assertRaisesRegex(RuntimeError, "GENERATION_UNEXPECTED_CLOSE"):
+            await _parse_chat_completion_stream(
+                response,
+                attempts=1,
+                generation_started=asyncio.get_running_loop().time(),
+                headers_ms=0,
+            )
+
     async def test_malformed_utf8_is_rejected_before_json_parsing(self):
         response = httpx.Response(
             200,
