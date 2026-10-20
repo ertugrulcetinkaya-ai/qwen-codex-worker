@@ -126,8 +126,9 @@ class McpStdioValidationTests(unittest.IsolatedAsyncioTestCase):
                                         result.structuredContent["status"], "validated"
                                     )
                                 else:
-                                    self.assertTrue(result.isError, result)
-                                    self.assertIn("AGENT_ACTION_LIMIT", str(result.content))
+                                    self.assertFalse(result.isError, result)
+                                    self.assertEqual(result.structuredContent["status"], "action_limit")
+                                    self.assertFalse(result.structuredContent["validated"])
                     diagnostics.seek(0)
                     logs = diagnostics.read()
                     self.assertIn("stage=VALIDATION_COMMAND status=ok", logs)
@@ -217,7 +218,7 @@ class McpStdioValidationTests(unittest.IsolatedAsyncioTestCase):
                                     status = await first.call_tool("qwen_agent_status", {"sandbox": str(sandbox)})
                                     self.assertEqual(status.structuredContent["status"], "running")
                                     self.assertTrue(status.structuredContent["task_id"])
-                                    self.assertEqual(status.structuredContent["last_stage"], "VALIDATION_START")
+                                    self.assertEqual(status.structuredContent["last_stage"], "VALIDATOR_PREFLIGHT")
                                     competing = await asyncio.wait_for(second.call_tool("qwen_agent", args), 3)
                                     self.assertTrue(competing.isError)
                                     self.assertIn("sandbox is already in use", str(competing.content))
@@ -240,7 +241,7 @@ class McpStdioValidationTests(unittest.IsolatedAsyncioTestCase):
                                     self.assertTrue(timeout_result.structuredContent["task_id"])
                                     self.assertTrue(timeout_result.structuredContent["resumable"])
                                     self.assertIn(timeout_result.structuredContent["last_stage"],
-                                                  {"VALIDATION_START", "VALIDATION_COMMAND"})
+                                                  {"VALIDATOR_PREFLIGHT", "VALIDATION_COMMAND"})
                                     timeout_status = await first.call_tool("qwen_agent_status", {"sandbox": str(sandbox)})
                                     self.assertEqual(timeout_status.structuredContent["task_id"], timeout_result.structuredContent["task_id"])
                                     self.assertEqual(timeout_status.structuredContent["status"], "timed_out")

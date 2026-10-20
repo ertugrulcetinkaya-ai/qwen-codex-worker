@@ -2920,6 +2920,15 @@ class RepairBudgetStoreTests(unittest.TestCase):
 
         self.assertEqual(restarted_process.stdout.strip(), "2")
 
+    def test_unused_repair_reservation_can_be_refunded_atomically(self):
+        task_id = self.store.assign_task_id(self.sandbox)
+        self.assertEqual(self.store.reserve_repair(task_id), 1)
+
+        self.assertEqual(self.store.release_repair(task_id), 0)
+        snapshot = self.store.snapshot(task_id)
+        self.assertEqual(snapshot.repairs_used, 0)
+        self.assertIsNone(snapshot.blocked_reason)
+
     def test_concurrent_reservations_cannot_exceed_three_repairs(self):
         task_id = self.store.assign_task_id(self.sandbox)
 
@@ -3012,6 +3021,8 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         task_id=None,
         sandbox_path=None,
         preflight_outcomes=None,
+        endpoint_preflight=None,
+        generation_error=None,
     ):
         generations = list(actions)
         selected_validation_commands = validation_commands or []
@@ -3042,15 +3053,20 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
             }
             return self.generation(action)
 
+        async def failing_turn(*_args, **_kwargs):
+            raise generation_error
+
         async def invoke_in(directory):
             if not Path(directory, "example.txt").exists():
                 Path(directory, "example.txt").write_text(
                     "bad\n", encoding="utf-8"
                 )
             with mock.patch(
-                "qwen_agent._preflight", new=_fake_preflight
+                "qwen_agent._preflight",
+                new=endpoint_preflight or _fake_preflight,
             ), mock.patch(
-                "qwen_agent._generate_agent_turn", new=fake_turn
+                "qwen_agent._generate_agent_turn",
+                new=failing_turn if generation_error is not None else fake_turn,
             ), mock.patch(
                 "qwen_agent._discover_command_sandbox",
                 return_value=fake_sandbox,
@@ -3129,6 +3145,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertTrue(result.validated)
         self.assertEqual(seen, [
+            ("status", ("old", "old"), True),
             ("diff", ("new", "old"), True),
             ("diff", ("new", "new"), True),
             ("status", ("new", "new"), True),
@@ -3203,6 +3220,78 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake_sandbox.preflight_calls), 1)
         self.assertIn("VALIDATOR_PREFLIGHT_FAILURES", messages[0][1]["content"])
 
+    async def test_endpoint_infrastructure_failure_blocks_without_repair(self):
+        async def unreachable_endpoint(*_args, **_kwargs):
+            raise RuntimeError("endpoint_unreachable: refused")
+
+        command = self.validation_command
+        with tempfile.TemporaryDirectory() as sandbox:
+            Path(sandbox, "example.txt").write_text("bad\n", encoding="utf-8")
+            with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+                await self.invoke(
+                    [{"action": "done", "summary": "must not be requested"}],
+                    [],
+                    allowed_commands=[command],
+                    validation_commands=[command],
+                    preflight_outcomes=[(1, "baseline test failure", "")],
+                    endpoint_preflight=unreachable_endpoint,
+                    sandbox_path=sandbox,
+                )
+
+            first_result = raised.exception.result
+            self.assertEqual(first_result.status, "infrastructure_error")
+            self.assertEqual(first_result.failure_kind, "endpoint_unreachable")
+            self.assertEqual(first_result.model_calls, 0)
+            self.assertEqual(first_result.repair_count, 0)
+            self.assertEqual(first_result.host_validation_status, "failed")
+            task_id = first_result.task_id
+            snapshot = RepairBudgetStore(self.budget_path).snapshot(task_id)
+            self.assertEqual(snapshot.repairs_used, 0)
+            self.assertEqual(snapshot.blocked_reason, "agent_infrastructure_error")
+
+            with self.assertRaises(qwen_agent.AgentExecutionFailure) as blocked:
+                await self.invoke(
+                    [{"action": "done", "summary": "must remain blocked"}],
+                    [],
+                    allowed_commands=[command],
+                    validation_commands=[command],
+                    task_id=task_id,
+                    sandbox_path=sandbox,
+                )
+
+        self.assertEqual(
+            blocked.exception.result.failure_kind, "agent_infrastructure_error"
+        )
+        self.assertEqual(blocked.exception.result.model_calls, 0)
+        self.assertEqual(blocked.exception.result.repair_count, 0)
+        self.assertEqual(self.last_fake_sandbox.preflight_calls, [])
+
+    async def test_generation_infrastructure_failure_refunds_reserved_repair(self):
+        command = self.validation_command
+        with tempfile.TemporaryDirectory() as sandbox:
+            Path(sandbox, "example.txt").write_text("bad\n", encoding="utf-8")
+            with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+                await self.invoke(
+                    [{"action": "done", "summary": "not reached"}],
+                    [],
+                    allowed_commands=[command],
+                    validation_commands=[command],
+                    preflight_outcomes=[(1, "baseline test failure", "")],
+                    generation_error=RuntimeError(
+                        "generation_connect_error: refused"
+                    ),
+                    sandbox_path=sandbox,
+                )
+
+        result = raised.exception.result
+        self.assertEqual(result.status, "infrastructure_error")
+        self.assertEqual(result.failure_kind, "generation_connect_error")
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(result.repair_count, 0)
+        snapshot = RepairBudgetStore(self.budget_path).snapshot(result.task_id)
+        self.assertEqual(snapshot.repairs_used, 0)
+        self.assertEqual(snapshot.blocked_reason, "agent_infrastructure_error")
+
     async def test_validator_preflight_stops_before_qwen_on_launch_failure(self):
         command = self.validation_command
         with tempfile.TemporaryDirectory() as sandbox:
@@ -3259,7 +3348,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
             "-p mobile/tsconfig.json"
         )
         policy = qwen_agent.ValidationPolicy.from_commands(
-            [command], (qwen_agent._parse_command(command),)
+            [command]
         )
         self.assertEqual(
             policy.commands,
@@ -3275,7 +3364,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 AgentError, "direct executable|forbidden"
             ):
                 qwen_agent.ValidationPolicy.from_commands(
-                    [wrapper], (qwen_agent._parse_command(wrapper),)
+                    [wrapper]
                 )
 
     async def test_repair_budget_is_shared_across_separate_agent_calls(self):
@@ -3306,7 +3395,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             first_result = first.exception.result
-            self.assertEqual(first_result.repair_count, 2)
+            self.assertEqual(first_result.repair_count, 1)
             task_id = first_result.task_id
             self.assertIsNotNone(task_id)
 
@@ -3334,11 +3423,39 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             second_result = second.exception.result
-            self.assertEqual(second_result.failure_kind, "validation_repair_limit")
+            self.assertEqual(second_result.failure_kind, "action_limit")
             self.assertEqual(second_result.model_calls, 2)
-            self.assertEqual(second_result.repair_count, 3)
+            self.assertEqual(second_result.repair_count, 2)
 
             with self.assertRaises(qwen_agent.AgentExecutionFailure) as third:
+                await self.invoke(
+                    [
+                        {"action": "read", "path": "example.txt"},
+                        {
+                            "action": "replace",
+                            "path": "example.txt",
+                            "old": "second candidate",
+                            "new": "third candidate",
+                        },
+                    ],
+                    [
+                        (1, "resume test failure", ""),
+                        (1, "post-edit test failure", ""),
+                    ],
+                    allowed_commands=[command],
+                    validation_commands=[command],
+                    max_actions=2,
+                    resume=True,
+                    task_id=task_id,
+                    sandbox_path=sandbox,
+                )
+
+            third_result = third.exception.result
+            self.assertEqual(third_result.failure_kind, "validation_repair_limit")
+            self.assertEqual(third_result.model_calls, 2)
+            self.assertEqual(third_result.repair_count, 3)
+
+            with self.assertRaises(qwen_agent.AgentExecutionFailure) as fourth:
                 await self.invoke(
                     [],
                     [(1, "resume test failure", "")],
@@ -3350,10 +3467,12 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                     sandbox_path=sandbox,
                 )
 
-            third_result = third.exception.result
-            self.assertEqual(third_result.failure_kind, "validation_repair_limit")
-            self.assertEqual(third_result.model_calls, 0)
-            self.assertEqual(third_result.repair_count, 3)
+            fourth_result = fourth.exception.result
+            self.assertEqual(
+                fourth_result.failure_kind, "validation_repair_limit"
+            )
+            self.assertEqual(fourth_result.model_calls, 0)
+            self.assertEqual(fourth_result.repair_count, 3)
 
     async def test_host_validation_infrastructure_failure_is_not_a_pass(self):
         with tempfile.TemporaryDirectory() as directory:

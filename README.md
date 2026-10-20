@@ -206,6 +206,9 @@ sandbox failures are reported as `status="infrastructure_error"` and stop
 without requesting a code repair. A subsequent `done` after any successful
 `replace` or `write` mutation runs the required validation again; model-selected
 `run` results are never treated as proof of completion.
+If the configured Qwen endpoint is unavailable, the worker returns
+`status="infrastructure_error"`, refunds any repair reservation for which no
+model response was received, and blocks further calls for that task ID.
 
 Each job has a 900-second default wall-clock budget. Override it with MCP or
 JSON `job_timeout_seconds`, or CLI `--job-timeout-seconds`; the accepted range

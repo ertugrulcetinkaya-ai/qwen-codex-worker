@@ -15,6 +15,7 @@ from pathlib import Path
 MAX_VALIDATION_REPAIR_ROUNDS = 3
 _TASK_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _BLOCK_REASONS = {
+    "agent_infrastructure_error",
     "repair_budget_exhausted",
     "validation_infrastructure_error",
     "repair_budget_infrastructure_error",
@@ -333,6 +334,40 @@ class RepairBudgetStore:
                 connection.commit()
                 raise RepairBudgetExhausted("repair_budget_exhausted")
             repairs_used = snapshot.repairs_used + 1
+            connection.execute(
+                "UPDATE task_repair_budgets SET repairs_used = ? WHERE task_id = ?",
+                (repairs_used, task_id),
+            )
+            connection.commit()
+            return repairs_used
+        except RepairBudgetError:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        except sqlite3.Error:
+            if connection.in_transaction:
+                connection.rollback()
+            raise RepairBudgetStorageError(
+                "secure repair budget storage is unavailable"
+            ) from None
+        finally:
+            connection.close()
+
+    def release_repair(self, task_id: str) -> int:
+        """Refund an unused reservation when no repair response was produced."""
+        task_id = validate_task_id(task_id)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._begin(connection, task_id)
+            snapshot = self._read_snapshot(connection, task_id)
+            if snapshot.completed:
+                raise RepairBudgetCompleted("task is already complete")
+            if snapshot.repairs_used < 1:
+                raise RepairBudgetStorageError(
+                    "repair budget has no reservation to release"
+                )
+            repairs_used = snapshot.repairs_used - 1
             connection.execute(
                 "UPDATE task_repair_budgets SET repairs_used = ? WHERE task_id = ?",
                 (repairs_used, task_id),
