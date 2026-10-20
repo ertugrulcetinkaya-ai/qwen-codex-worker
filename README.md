@@ -176,10 +176,12 @@ that means only that it has finished editing. With no required validation
 commands the result is `status="done", validated=false`. With required
 commands, the host runs them sequentially after `done`; only when all return
 zero does the result become `status="validated", validated=true`. A failed
-validation is returned to the model as bounded feedback so it can repair the
-sandbox, with at most three validation rounds. A subsequent `done` after any
-successful `replace` or `write` mutation runs the required validation again;
-model-selected `run` results are never treated as proof of completion.
+test or compiler failure is returned to the model as bounded feedback, with at
+most three code repair rounds after the initial check. Command-launch and
+sandbox failures are reported as `status="infrastructure_error"` and stop
+without requesting a code repair. A subsequent `done` after any successful
+`replace` or `write` mutation runs the required validation again; model-selected
+`run` results are never treated as proof of completion.
 
 Each job has a 900-second default wall-clock budget. Override it with MCP or
 JSON `job_timeout_seconds`, or CLI `--job-timeout-seconds`; the accepted range
@@ -212,17 +214,20 @@ failed host check or the record of an edit that failed an intermediate check.
 
 When execution stops before validation succeeds, the profile adapter returns a
 structured result with `validated=false` and a failure `status` (`action_limit`,
-`host_validation_failed`, or `failed`) instead of dropping the run metrics as an
-exception. `failure_kind`, `host_validation_status`, and the last validation
-command return codes distinguish an exhausted action budget from a failed host
-check. `host_validation_status` describes the latest host run; `validated` is
-the final completion gate. The result also reports `model_calls`,
+`host_validation_failed`, `infrastructure_error`, or `failed`) instead of
+dropping the run metrics as an exception. `failure_kind`,
+`host_validation_status`, and the last validation record distinguish an
+exhausted action budget, a test failure, and an infrastructure failure. The last
+record includes the command, working directory, return code, and failure
+classification. Bounded stdout/stderr are sent as repair feedback but omitted
+from the returned summary. `host_validation_status` describes the latest host
+run; `validated` is the final completion gate. The result also reports `model_calls`,
 prompt/completion token totals,
 elapsed time, file edit actions, validation repair rounds, and configured
 action-budget usage. Reasoning tokens and token totals remain `null` when the
-host did not receive complete usage data for every model call. Validation
-summaries omit stdout and stderr. `status="validated", validated=true` is the
-only status that certifies completion after all required host commands passed.
+host did not receive complete usage data for every model call.
+`status="validated", validated=true` is the only status that certifies
+completion after all required host commands passed.
 
 Commands use the macOS `sandbox-exec` backend fail-closed when it is available.
 Model-selected `run` commands can read only the declared readable scopes and

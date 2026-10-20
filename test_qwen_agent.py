@@ -24,6 +24,7 @@ import qwen_worker_server
 from qwen_agent import (
     MAX_AGENT_HISTORY_CHARS,
     MAX_AGENT_RECENT_INTERACTIONS,
+    MAX_VALIDATION_REPAIR_ROUNDS,
     MAX_VALIDATION_ROUNDS,
     AgentConversation,
     AgentError,
@@ -2717,6 +2718,27 @@ class AgentConversationTests(unittest.TestCase):
 
 
 class AgentValidationConversationTests(unittest.TestCase):
+    def test_validation_classifies_launch_failures_separately_from_test_failures(self):
+        launch_failure = ValidationResult(
+            "npm --prefix mobile run typecheck",
+            126,
+            "> tsc --noEmit\n",
+            "Error opening /private/var/select/sh: Operation not permitted\n"
+            "sh: tsc: /usr/bin/env: bad interpreter: Operation not permitted\n",
+        )
+        assertion_failure = ValidationResult(
+            "npm test",
+            1,
+            "FAIL src/example.test.ts\nExpected true to be false\n",
+            "",
+        )
+
+        self.assertEqual(launch_failure.failure_kind, "infrastructure_error")
+        self.assertEqual(assertion_failure.failure_kind, "test_failure")
+        self.assertEqual(
+            launch_failure.feedback(1)["failure_kind"], "infrastructure_error"
+        )
+
     def test_validation_state_requires_current_generation(self):
         state = qwen_agent.ValidationState()
         self.assertEqual(state.phase, ValidationPhase.EDITING)
@@ -3025,6 +3047,9 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 "validation command execution failed",
                 infrastructure_result[0].stderr,
             )
+            self.assertEqual(
+                infrastructure_result[0].failure_kind, "infrastructure_error"
+            )
 
             state = qwen_agent.ValidationState()
             state.start_round(1)
@@ -3125,10 +3150,12 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.result.action_limit_usage, 1.0)
         self.assertEqual(failure.result.repair_count, 1)
         self.assertEqual(failure.result.host_validation_status, "failed")
-        self.assertEqual(
-            failure.result.last_host_validation,
-            [{"command": "git diff", "returncode": 1, "passed": False}],
-        )
+        last_validation = failure.result.last_host_validation[0]
+        self.assertEqual(last_validation["command"], "git diff")
+        self.assertEqual(last_validation["returncode"], 1)
+        self.assertFalse(last_validation["passed"])
+        self.assertEqual(last_validation["failure_kind"], "test_failure")
+        self.assertTrue(last_validation["cwd"])
         self.assertNotIn("PRIVATE_VALIDATION_OUTPUT", repr(failure.result.as_dict()))
 
         feedback = json.loads(messages[1][-1]["content"])
@@ -3309,6 +3336,106 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.validated)
         self.assertEqual(len(fake_sandbox.calls), 2)
+
+    async def test_post_edit_infrastructure_failure_stops_without_code_repair(self):
+        with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+            await self.invoke(
+                [
+                    {
+                        "action": "replace",
+                        "path": "example.txt",
+                        "old": "bad",
+                        "new": "candidate",
+                    },
+                    {"action": "done", "summary": "finished"},
+                ],
+                [
+                    (
+                        126,
+                        "> tsc --noEmit\n",
+                        "Error opening /private/var/select/sh: Operation not permitted\n"
+                        "sh: tsc: /usr/bin/env: bad interpreter: Operation not permitted\n",
+                    )
+                ],
+                allowed_commands=[self.validation_command],
+                validation_commands=[self.validation_command],
+            )
+
+        result = raised.exception.result
+        self.assertEqual(result.status, "infrastructure_error")
+        self.assertEqual(result.failure_kind, "validation_infrastructure_error")
+        self.assertEqual(result.host_validation_status, "infrastructure_error")
+        self.assertFalse(result.validated)
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(result.repair_count, 0)
+        self.assertEqual(result.post_edit_validation_runs, 1)
+        self.assertEqual(result.post_edit_validation_failures, 1)
+        last_validation = result.last_host_validation[0]
+        self.assertEqual(last_validation["returncode"], 126)
+        self.assertEqual(last_validation["failure_kind"], "infrastructure_error")
+        self.assertNotIn("stderr", last_validation)
+
+    async def test_explicit_infrastructure_run_stops_before_any_repair(self):
+        command = "npm --prefix mobile run typecheck"
+        with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+            await self.invoke(
+                [{"action": "run", "command": command}],
+                [
+                    (
+                        126,
+                        "> tsc --noEmit\n",
+                        "Error opening /private/var/select/sh: Operation not permitted\n"
+                        "sh: tsc: /usr/bin/env: bad interpreter: Operation not permitted\n",
+                    )
+                ],
+                allowed_commands=[command],
+                validation_commands=[command],
+            )
+
+        result = raised.exception.result
+        self.assertEqual(result.status, "infrastructure_error")
+        self.assertFalse(result.validated)
+        self.assertEqual(result.model_calls, 1)
+        self.assertEqual(result.repair_count, 0)
+        self.assertEqual(result.host_validation_status, "infrastructure_error")
+        self.assertEqual(result.last_host_validation[0]["command"], command)
+
+    async def test_post_edit_validation_never_grants_more_than_three_repairs(self):
+        actions = [
+            {
+                "action": "replace",
+                "path": "example.txt",
+                "old": old,
+                "new": new,
+            }
+            for old, new in (
+                ("bad", "candidate one"),
+                ("candidate one", "candidate two"),
+                ("candidate two", "candidate three"),
+                ("candidate three", "candidate four"),
+            )
+        ]
+        with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+            await self.invoke(
+                actions,
+                [(1, "FAIL: assertion still failing", "") for _ in range(4)],
+                allowed_commands=[self.validation_command],
+                validation_commands=[self.validation_command],
+                max_actions=10,
+            )
+
+        result = raised.exception.result
+        self.assertEqual(result.status, "host_validation_failed")
+        self.assertEqual(result.failure_kind, "validation_repair_limit")
+        self.assertFalse(result.validated)
+        self.assertEqual(result.model_calls, 4)
+        self.assertEqual(result.repair_count, MAX_VALIDATION_REPAIR_ROUNDS)
+        self.assertEqual(
+            result.post_edit_validation_runs, MAX_VALIDATION_REPAIR_ROUNDS + 1
+        )
+        self.assertEqual(
+            result.post_edit_validation_failures, MAX_VALIDATION_REPAIR_ROUNDS + 1
+        )
 
     async def test_edit_validation_failure_is_repaired_before_done(self):
         messages = []
@@ -3600,7 +3727,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sandbox.calls[0][1]["access_policy"].validation)
 
     async def test_validation_round_limit_is_bounded(self):
-        with self.assertRaisesRegex(RuntimeError, "AGENT_VALIDATION_LIMIT"):
+        with self.assertRaisesRegex(RuntimeError, "AGENT_VALIDATION_REPAIR_LIMIT"):
             await self.invoke(
                 [
                     {"action": "done", "summary": "first"},

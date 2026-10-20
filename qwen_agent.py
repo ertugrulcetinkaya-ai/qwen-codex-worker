@@ -186,7 +186,9 @@ MAX_AGENT_STATE_EVENTS = 100
 MAX_AGENT_VALIDATION_FAILURE_CHARS = 8_000
 MAX_AGENT_CONTEXT_LIST_CHARS = 4_000
 MAX_PINNED_FAILURE_CHARS = 4_000
-MAX_VALIDATION_ROUNDS = 3
+# Allow one initial host check followed by at most three code repair rounds.
+MAX_VALIDATION_REPAIR_ROUNDS = 3
+MAX_VALIDATION_ROUNDS = MAX_VALIDATION_REPAIR_ROUNDS + 1
 AGENT_SYSTEM_PROMPT = """You are a constrained code implementation worker operating only inside the
 explicit sandbox supplied by the caller.
 
@@ -2951,16 +2953,52 @@ class ValidationResult:
     def passed(self) -> bool:
         return self.returncode == 0
 
+    @property
+    def failure_kind(self) -> str:
+        if self.passed:
+            return "passed"
+        output = f"{self.stderr}\n{self.stdout}".casefold()
+        launch_failure_markers = (
+            "bad interpreter",
+            "command not found",
+            "exec format error",
+            "validation command execution failed:",
+            "sandbox-exec:",
+        )
+        if any(marker in output for marker in launch_failure_markers) or re.search(
+            r"error opening .+:\s*operation not permitted", output
+        ):
+            return "infrastructure_error"
+        has_test_failure_summary = re.search(
+            r"\b(?:fail|failed|assertion|test suites?|tests? failed)\b",
+            output,
+        ) is not None
+        if self.returncode in {126, 127} and not has_test_failure_summary:
+            return "infrastructure_error"
+        return "test_failure"
+
     def feedback(self, validation_round: int) -> dict[str, Any]:
         return {
             "ok": False,
             "action": "validation",
             "command": self.command,
             "returncode": self.returncode,
+            "failure_kind": self.failure_kind,
             "stdout": self.stdout,
             "stderr": self.stderr,
             "validation_round": validation_round,
         }
+
+
+def _validation_result_record(result: ValidationResult, *, cwd: Path) -> dict[str, Any]:
+    """Keep bounded status metadata without copying command output into results."""
+    return {
+        "command": result.command,
+        "cwd": str(cwd),
+        "returncode": result.returncode,
+        "passed": result.passed,
+        "failure_kind": result.failure_kind,
+    }
 
 
 @dataclass
@@ -3950,6 +3988,10 @@ def _error_kind(exc: BaseException, *, stage: str) -> str:
         return "invalid_json"
     if "action limit" in message or "action_limit" in message:
         return "action_limit"
+    if "validation infrastructure" in message or "validation_infrastructure" in message:
+        return "validation_infrastructure_error"
+    if "validation repair limit" in message or "validation_repair_limit" in message:
+        return "validation_repair_limit"
     if "validation limit" in message or "validation_limit" in message:
         return "validation_limit"
     if stage == "ACTION_VALIDATE":
@@ -4847,13 +4889,24 @@ async def _run_qwen_agent_impl(
                     action_limit_usage=0.0,
                     host_validation_status="passed",
                     last_host_validation=[
-                        {
-                            "command": item.command,
-                            "returncode": item.returncode,
-                            "passed": item.passed,
-                        }
+                        _validation_result_record(item, cwd=agent.root)
                         for item in validation_state.last_results
                     ],
+                )
+
+            failed_resume_result = next(
+                item for item in resume_results if not item.passed
+            )
+            if failed_resume_result.failure_kind == "infrastructure_error":
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise RuntimeError(
+                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                    f"{failed_resume_result.command} could not run"
+                )
+            if repair_count >= MAX_VALIDATION_REPAIR_ROUNDS:
+                current_stage = "VALIDATION_REPAIR_LIMIT"
+                raise RuntimeError(
+                    f"AGENT_VALIDATION_REPAIR_LIMIT: {MAX_VALIDATION_REPAIR_ROUNDS}"
                 )
 
             validation_failure = "\n".join(
@@ -5270,6 +5323,49 @@ async def _run_qwen_agent_impl(
                                 "edit a test or read-only dependency."
                             )
                     else:
+                        if (
+                            action.get("action") == "run"
+                            and isinstance(action.get("command"), str)
+                            and _parse_command(action["command"])
+                            in validation_policy.commands
+                            and result.get("ok") is not True
+                        ):
+                            raw_returncode = result.get("returncode")
+                            raw_stdout = result.get("stdout", "")
+                            raw_stderr = result.get("stderr", "")
+                            validation_result = ValidationResult(
+                                shlex.join(_parse_command(action["command"])),
+                                raw_returncode
+                                if isinstance(raw_returncode, int)
+                                and not isinstance(raw_returncode, bool)
+                                else 1,
+                                raw_stdout if isinstance(raw_stdout, str) else "",
+                                raw_stderr if isinstance(raw_stderr, str) else "",
+                            )
+                            validation_state.last_results = (validation_result,)
+                            validation_state.failures_total += 1
+                            validation_state.phase = ValidationPhase.FAILED
+                            validation_state.validated_generation = None
+                            validation_state.repair_required = True
+                            if validation_result.failure_kind == "infrastructure_error":
+                                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                                    f"{validation_result.command} could not run"
+                                )
+                            if repair_count >= MAX_VALIDATION_REPAIR_ROUNDS:
+                                current_stage = "VALIDATION_REPAIR_LIMIT"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_REPAIR_LIMIT: "
+                                    f"{MAX_VALIDATION_REPAIR_ROUNDS}"
+                                )
+                            repair_count += 1
+                            result["validation_failure_kind"] = "test_failure"
+                            result["repair_directive"] = (
+                                "The allowlisted validation command ran and reported "
+                                "a test or compiler failure. Inspect its output and "
+                                "make one targeted in-scope code repair."
+                            )
                         protocol_error_streak = 0
                         _diagnostic(
                             task_id,
@@ -5350,6 +5446,21 @@ async def _run_qwen_agent_impl(
                                     "post-edit validation returned no results"
                                 )
                             post_edit_validation_failures += 1
+                            if (
+                                failed_post_edit_result.failure_kind
+                                == "infrastructure_error"
+                            ):
+                                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                                    f"{failed_post_edit_result.command} could not run"
+                                )
+                            if repair_count >= MAX_VALIDATION_REPAIR_ROUNDS:
+                                current_stage = "VALIDATION_REPAIR_LIMIT"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_REPAIR_LIMIT: "
+                                    f"{MAX_VALIDATION_REPAIR_ROUNDS}"
+                                )
                             repair_count += 1
                             failure_feedback = failed_post_edit_result.feedback(
                                 validation_round=post_edit_validation_runs
@@ -5593,11 +5704,7 @@ async def _run_qwen_agent_impl(
                             action_limit_usage=action_number / max_actions,
                             host_validation_status="passed",
                             last_host_validation=[
-                                {
-                                    "command": item.command,
-                                    "returncode": item.returncode,
-                                    "passed": item.passed,
-                                }
+                                _validation_result_record(item, cwd=agent.root)
                                 for item in validation_state.last_results
                             ],
                         )
@@ -5619,7 +5726,20 @@ async def _run_qwen_agent_impl(
                         )
                         + 1,
                         returncode=failed_result.returncode,
+                        failure_kind=failed_result.failure_kind,
                     )
+                    if failed_result.failure_kind == "infrastructure_error":
+                        current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                        raise RuntimeError(
+                            "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                            f"{failed_result.command} could not run"
+                        )
+                    if repair_count >= MAX_VALIDATION_REPAIR_ROUNDS:
+                        current_stage = "VALIDATION_REPAIR_LIMIT"
+                        raise RuntimeError(
+                            "AGENT_VALIDATION_REPAIR_LIMIT: "
+                            f"{MAX_VALIDATION_REPAIR_ROUNDS}"
+                        )
                     if validation_state.validation_rounds >= validation_round_limit:
                         raise RuntimeError(
                             f"AGENT_VALIDATION_LIMIT: {validation_round_limit}"
@@ -5713,8 +5833,15 @@ async def _run_qwen_agent_impl(
         failure_status = (
             "action_limit"
             if kind == "action_limit"
+            else "infrastructure_error"
+            if kind == "validation_infrastructure_error"
             else "host_validation_failed"
-            if kind in {"done_without_repair", "validation_limit"}
+            if kind
+            in {
+                "done_without_repair",
+                "validation_limit",
+                "validation_repair_limit",
+            }
             else "failed"
         )
         validation_results = (
@@ -5728,6 +5855,11 @@ async def _run_qwen_agent_impl(
             host_validation_status = "not_run"
         elif all(result.passed for result in validation_results):
             host_validation_status = "passed"
+        elif any(
+            result.failure_kind == "infrastructure_error"
+            for result in validation_results
+        ):
+            host_validation_status = "infrastructure_error"
         else:
             host_validation_status = "failed"
 
@@ -5739,6 +5871,14 @@ async def _run_qwen_agent_impl(
             ),
             "validation_limit": (
                 "Required host validation did not pass within the allowed rounds."
+            ),
+            "validation_infrastructure_error": (
+                "Host validation could not run in the configured command sandbox; "
+                "the worker stopped without requesting a code repair."
+            ),
+            "validation_repair_limit": (
+                "Required host validation still fails after the maximum of three "
+                "reasoned code repair rounds."
             ),
         }.get(kind, f"Agent execution failed during {current_stage}.")
         elapsed_ms = _elapsed_ms(started)
@@ -5780,11 +5920,7 @@ async def _run_qwen_agent_impl(
             host_validation_status=host_validation_status,
             last_host_validation=(
                 [
-                    {
-                        "command": result.command,
-                        "returncode": result.returncode,
-                        "passed": result.passed,
-                    }
+                    _validation_result_record(result, cwd=agent.root)
                     for result in validation_results
                 ]
                 if validation_results
