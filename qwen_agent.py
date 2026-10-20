@@ -1265,6 +1265,14 @@ class AgentResult:
     first_token_ms: int | None = None
     reasoning_tokens: int | None = None
     response_parse_errors: int = 0
+    file_edit_actions: int = 0
+    repair_count: int = 0
+    max_actions: int | None = None
+    action_limit_usage: float | None = None
+    failure_kind: str | None = None
+    failure_reason: str | None = None
+    host_validation_status: str | None = None
+    last_host_validation: list[dict[str, Any]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1285,6 +1293,14 @@ class AgentResult:
             "post_edit_validation_runs": self.post_edit_validation_runs,
             "post_edit_validation_failures": self.post_edit_validation_failures,
             "rollback_count": self.rollback_count,
+            "file_edit_actions": self.file_edit_actions,
+            "repair_count": self.repair_count,
+            "max_actions": self.max_actions,
+            "action_limit_usage": self.action_limit_usage,
+            "failure_kind": self.failure_kind,
+            "failure_reason": self.failure_reason,
+            "host_validation_status": self.host_validation_status,
+            "last_host_validation": self.last_host_validation,
             "reasoning_chars": self.reasoning_chars,
             "elapsed_ms": self.elapsed_ms,
             "read_bytes": self.read_bytes,
@@ -1300,6 +1316,14 @@ class AgentResult:
             "reasoning_tokens": self.reasoning_tokens,
             "response_parse_errors": self.response_parse_errors,
         }
+
+
+class AgentExecutionFailure(RuntimeError):
+    """Execution failure that retains its host-observed metrics and status."""
+
+    def __init__(self, message: str, result: AgentResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 def _relative_path(value: Any, *, field: str = "path") -> str:
@@ -4611,7 +4635,12 @@ async def _run_qwen_agent_impl(
     protocol_error_streak = 0
     post_edit_validation_runs = 0
     post_edit_validation_failures = 0
+    file_edit_actions = 0
+    repair_count = 0
     agent: SandboxAgent | None = None
+    validation_policy: ValidationPolicy | None = None
+    validation_state: ValidationState | None = None
+    model: str | None = None
     pending_repair_read_path: str | None = None
     progress_guard = ActionProgressGuard()
 
@@ -4812,6 +4841,19 @@ async def _run_qwen_agent_impl(
                     discovery_actions=progress_guard.discovery_actions,
                     protocol_errors=protocol_errors,
                     rollback_count=agent.rollback_count,
+                    file_edit_actions=file_edit_actions,
+                    repair_count=repair_count,
+                    max_actions=max_actions,
+                    action_limit_usage=0.0,
+                    host_validation_status="passed",
+                    last_host_validation=[
+                        {
+                            "command": item.command,
+                            "returncode": item.returncode,
+                            "passed": item.passed,
+                        }
+                        for item in validation_state.last_results
+                    ],
                 )
 
             validation_failure = "\n".join(
@@ -4828,6 +4870,7 @@ async def _run_qwen_agent_impl(
                 if part
             )
             validation_state.prepare_retry()
+            repair_count += 1
 
         conversation = AgentConversation(
             task,
@@ -4871,7 +4914,6 @@ async def _run_qwen_agent_impl(
                 attempts=preflight_attempts,
             )
             for action_number in range(1, max_actions + 1):
-                model_calls += 1
                 current_stage = "MODEL_REQUEST"
                 writable_paths = [
                     scope for scope, _is_directory in agent.writable_scopes
@@ -4954,6 +4996,7 @@ async def _run_qwen_agent_impl(
                         f"{edit_instruction}\n{target_scope_instruction}"
                     )
                 messages, history_stats = conversation.snapshot(required_instruction=edit_instruction)
+                model_calls += 1
                 _diagnostic(
                     task_id,
                     sandbox_name,
@@ -5088,6 +5131,9 @@ async def _run_qwen_agent_impl(
                         feedback_chars=len(result_content),
                     )
                     continue
+
+                if action.get("action") in {"replace", "write"}:
+                    file_edit_actions += 1
 
                 _diagnostic(
                     task_id,
@@ -5304,6 +5350,7 @@ async def _run_qwen_agent_impl(
                                     "post-edit validation returned no results"
                                 )
                             post_edit_validation_failures += 1
+                            repair_count += 1
                             failure_feedback = failed_post_edit_result.feedback(
                                 validation_round=post_edit_validation_runs
                             )
@@ -5448,6 +5495,11 @@ async def _run_qwen_agent_impl(
                             post_edit_validation_runs=post_edit_validation_runs,
                             post_edit_validation_failures=post_edit_validation_failures,
                             rollback_count=agent.rollback_count,
+                            file_edit_actions=file_edit_actions,
+                            repair_count=repair_count,
+                            max_actions=max_actions,
+                            action_limit_usage=action_number / max_actions,
+                            host_validation_status="not_configured",
                         )
 
                     current_stage = "VALIDATION_START"
@@ -5535,6 +5587,19 @@ async def _run_qwen_agent_impl(
                             post_edit_validation_runs=post_edit_validation_runs,
                             post_edit_validation_failures=post_edit_validation_failures,
                             rollback_count=agent.rollback_count,
+                            file_edit_actions=file_edit_actions,
+                            repair_count=repair_count,
+                            max_actions=max_actions,
+                            action_limit_usage=action_number / max_actions,
+                            host_validation_status="passed",
+                            last_host_validation=[
+                                {
+                                    "command": item.command,
+                                    "returncode": item.returncode,
+                                    "passed": item.passed,
+                                }
+                                for item in validation_state.last_results
+                            ],
                         )
 
                     failed_result = next(
@@ -5560,6 +5625,7 @@ async def _run_qwen_agent_impl(
                             f"AGENT_VALIDATION_LIMIT: {validation_round_limit}"
                         )
                     feedback = failed_result.feedback(validation_round)
+                    repair_count += 1
                     if repeat_count > 1:
                         feedback["progress_warning"] = result["progress_warning"]
                     conversation.record(
@@ -5641,4 +5707,101 @@ async def _run_qwen_agent_impl(
             rollback_count=agent.rollback_count if agent is not None else 0,
             elapsed_ms=_elapsed_ms(started),
         )
-        raise
+        if agent is None or current_stage == "PRECHECK":
+            raise
+
+        failure_status = (
+            "action_limit"
+            if kind == "action_limit"
+            else "host_validation_failed"
+            if kind in {"done_without_repair", "validation_limit"}
+            else "failed"
+        )
+        validation_results = (
+            validation_state.last_results
+            if validation_state is not None and validation_state.last_results
+            else ()
+        )
+        if validation_policy is None or not validation_policy.commands:
+            host_validation_status = "not_configured"
+        elif not validation_results:
+            host_validation_status = "not_run"
+        elif all(result.passed for result in validation_results):
+            host_validation_status = "passed"
+        else:
+            host_validation_status = "failed"
+
+        failure_reason = {
+            "action_limit": "Configured action budget was exhausted before completion.",
+            "done_without_repair": (
+                "Required host validation failed and the model repeated done "
+                "without repairing the sandbox."
+            ),
+            "validation_limit": (
+                "Required host validation did not pass within the allowed rounds."
+            ),
+        }.get(kind, f"Agent execution failed during {current_stage}.")
+        elapsed_ms = _elapsed_ms(started)
+        failure_result = AgentResult(
+            status=failure_status,
+            actions=model_calls,
+            files_changed=sorted(agent.changed_paths),
+            model_calls=model_calls,
+            reasoning_chars=reasoning_chars,
+            elapsed_ms=elapsed_ms,
+            read_bytes=agent.read_bytes,
+            write_bytes=agent.write_bytes,
+            validated=False,
+            validation_commands=(validation_policy.count if validation_policy else 0),
+            validation_failures=(
+                validation_state.failures_total if validation_state else 0
+            ),
+            validation_rounds=(
+                validation_state.validation_rounds if validation_state else 0
+            ),
+            **token_metrics(),
+            model=model,
+            repeated_actions=progress_guard.repeated_actions,
+            discovery_actions=progress_guard.discovery_actions,
+            protocol_errors=protocol_errors,
+            post_edit_validation_runs=post_edit_validation_runs,
+            post_edit_validation_failures=post_edit_validation_failures,
+            rollback_count=agent.rollback_count,
+            file_edit_actions=file_edit_actions,
+            repair_count=repair_count,
+            max_actions=max_actions if isinstance(max_actions, int) else None,
+            action_limit_usage=(
+                min(model_calls / max_actions, 1.0)
+                if isinstance(max_actions, int) and max_actions > 0
+                else None
+            ),
+            failure_kind=kind,
+            failure_reason=failure_reason,
+            host_validation_status=host_validation_status,
+            last_host_validation=(
+                [
+                    {
+                        "command": result.command,
+                        "returncode": result.returncode,
+                        "passed": result.passed,
+                    }
+                    for result in validation_results
+                ]
+                if validation_results
+                else None
+            ),
+        )
+        _diagnostic(
+            task_id,
+            sandbox_name,
+            "RESULT",
+            "failed",
+            result_status=failure_status,
+            validated=False,
+            host_validation_status=host_validation_status,
+            max_actions=max_actions,
+            action_limit_usage=failure_result.action_limit_usage,
+            file_edit_actions=file_edit_actions,
+            repair_count=repair_count,
+        )
+        raise AgentExecutionFailure(str(exc), failure_result) from exc

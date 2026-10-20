@@ -210,6 +210,20 @@ continues to return `status="done", validated=false`, while `--resume` requires
 at least one final command. A successful model-selected command cannot clear a
 failed host check or the record of an edit that failed an intermediate check.
 
+When execution stops before validation succeeds, the profile adapter returns a
+structured result with `validated=false` and a failure `status` (`action_limit`,
+`host_validation_failed`, or `failed`) instead of dropping the run metrics as an
+exception. `failure_kind`, `host_validation_status`, and the last validation
+command return codes distinguish an exhausted action budget from a failed host
+check. `host_validation_status` describes the latest host run; `validated` is
+the final completion gate. The result also reports `model_calls`,
+prompt/completion token totals,
+elapsed time, file edit actions, validation repair rounds, and configured
+action-budget usage. Reasoning tokens and token totals remain `null` when the
+host did not receive complete usage data for every model call. Validation
+summaries omit stdout and stderr. `status="validated", validated=true` is the
+only status that certifies completion after all required host commands passed.
+
 Commands use the macOS `sandbox-exec` backend fail-closed when it is available.
 Model-selected `run` commands can read only the declared readable scopes and
 trusted runtime paths, write only declared writable scopes, have network access

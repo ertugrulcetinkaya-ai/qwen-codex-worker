@@ -508,6 +508,12 @@ def main(arguments: list[str] | None = None) -> int:
         print(f"qwen-agent: {diagnostic}", file=sys.stderr)
         return 1
     sys.stdout.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n")
+    if result.get("status") in {
+        "action_limit",
+        "host_validation_failed",
+        "failed",
+    }:
+        return 1
     return 0
 
 

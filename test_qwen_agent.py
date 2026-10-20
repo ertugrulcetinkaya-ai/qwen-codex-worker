@@ -3100,7 +3100,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_validation_failure_is_feedback_for_the_next_model_turn(self):
         messages = []
-        with self.assertRaisesRegex(RuntimeError, "AGENT_ACTION_LIMIT"):
+        with self.assertRaisesRegex(RuntimeError, "AGENT_ACTION_LIMIT") as raised:
             await self.invoke(
                 [
                     {"action": "done", "summary": "finished"},
@@ -3112,6 +3112,24 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 max_actions=2,
                 capture_messages=messages,
             )
+
+        failure = raised.exception
+        self.assertIsInstance(failure, qwen_agent.AgentExecutionFailure)
+        self.assertEqual(failure.result.status, "action_limit")
+        self.assertFalse(failure.result.validated)
+        self.assertEqual(failure.result.failure_kind, "action_limit")
+        self.assertEqual(failure.result.model_calls, 2)
+        self.assertEqual(failure.result.completion_tokens, 2)
+        self.assertIsNone(failure.result.prompt_tokens)
+        self.assertEqual(failure.result.max_actions, 2)
+        self.assertEqual(failure.result.action_limit_usage, 1.0)
+        self.assertEqual(failure.result.repair_count, 1)
+        self.assertEqual(failure.result.host_validation_status, "failed")
+        self.assertEqual(
+            failure.result.last_host_validation,
+            [{"command": "git diff", "returncode": 1, "passed": False}],
+        )
+        self.assertNotIn("PRIVATE_VALIDATION_OUTPUT", repr(failure.result.as_dict()))
 
         feedback = json.loads(messages[1][-1]["content"])
         self.assertFalse(feedback["ok"])
@@ -3146,6 +3164,11 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.validated)
         self.assertEqual(result.model_calls, 4)
+        self.assertEqual(result.file_edit_actions, 1)
+        self.assertEqual(result.repair_count, 1)
+        self.assertEqual(result.max_actions, 4)
+        self.assertEqual(result.action_limit_usage, 1.0)
+        self.assertEqual(result.host_validation_status, "passed")
         self.assertEqual(result.validation_rounds, 2)
         self.assertEqual(result.validation_failures, 1)
         self.assertEqual(len(fake_sandbox.calls), 3)
@@ -3154,7 +3177,9 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("validation_repair_required", rejected_done["error"])
 
     async def test_repeated_done_after_failed_validation_stops_early(self):
-        with self.assertRaisesRegex(RuntimeError, "AGENT_DONE_WITHOUT_REPAIR"):
+        with self.assertRaisesRegex(
+            RuntimeError, "AGENT_DONE_WITHOUT_REPAIR"
+        ) as raised:
             await self.invoke(
                 [
                     {"action": "done", "summary": "first"},
@@ -3166,6 +3191,16 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 validation_commands=[self.validation_command],
                 max_actions=5,
             )
+        self.assertEqual(
+            raised.exception.result.status, "host_validation_failed"
+        )
+        self.assertFalse(raised.exception.result.validated)
+        self.assertEqual(
+            raised.exception.result.host_validation_status, "failed"
+        )
+        self.assertEqual(raised.exception.result.model_calls, 3)
+        self.assertEqual(raised.exception.result.action_limit_usage, 0.6)
+        self.assertEqual(raised.exception.result.repair_count, 1)
         self.assertEqual(len(self.last_fake_sandbox.calls), 1)
 
     async def test_one_model_pass_does_not_clear_other_host_failure(self):
