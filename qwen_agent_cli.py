@@ -34,6 +34,7 @@ from qwen_input_limits import (
     validate_string_list,
     validate_text,
 )
+from qwen_task_budget import validate_task_id
 
 
 class RequestError(ValueError):
@@ -154,6 +155,7 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
         "profile",
         "resume",
         "job_timeout_seconds",
+        "task_id",
     }
     unknown = sorted(set(request) - allowed)
     if unknown:
@@ -273,6 +275,13 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
         or not 0 < request["job_timeout_seconds"] <= 3600
     ):
         raise RequestError("job_timeout_seconds must be greater than 0 and at most 3600")
+    if "task_id" in request:
+        if request["task_id"] is None:
+            raise RequestError("task_id must be a host-issued 32-character lowercase hex ID")
+        try:
+            request["task_id"] = validate_task_id(request["task_id"])
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
     request.setdefault("profile", DEFAULT_PROFILE)
     request.setdefault("resume", False)
     return request
@@ -295,6 +304,7 @@ def _flag_parser() -> argparse.ArgumentParser:
                            help="disable checks between edits")
     parser.add_argument("--validation-read-path", action="append", default=[])
     parser.add_argument("--validation-output-path", action="append", default=[])
+    parser.add_argument("--task-id")
     task_group = parser.add_mutually_exclusive_group(required=True)
     task_group.add_argument("--task")
     task_group.add_argument("--task-file")
@@ -442,6 +452,13 @@ def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
         raise RequestError("validation_commands must not contain empty strings")
     if post_edit_commands is not None and any(not command.strip() for command in post_edit_commands):
         raise RequestError("post_edit_commands must not contain empty strings")
+    if parsed.task_id is not None:
+        try:
+            task_id = validate_task_id(parsed.task_id)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+    else:
+        task_id = None
     request = {
         "task": task,
         "sandbox": parsed.sandbox,
@@ -457,6 +474,7 @@ def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
         "profile": parsed.profile,
         "resume": parsed.resume,
         "job_timeout_seconds": parsed.job_timeout_seconds,
+        "task_id": task_id,
     }
     try:
         return ensure_request_budget(request)
@@ -487,6 +505,7 @@ async def _run(arguments: list[str]) -> dict[str, Any]:
         max_actions=request.get("max_actions", 30),
         resume=request.get("resume", False),
         job_timeout_seconds=request.get("job_timeout_seconds", 900),
+        task_id=request.get("task_id"),
     )
 
 

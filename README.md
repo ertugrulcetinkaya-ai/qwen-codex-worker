@@ -171,13 +171,37 @@ of `allowed_commands`. A command listed only in `validation_commands` (or only
 with `--validation-command` in flag mode) can be run by the host, not by the
 model. Existing requests listing the same command in both lists remain valid:
 the model may run it with model permissions, and the host runs it with validation
-permissions. Both paths use the command parser and sandbox. When the model says `done`,
+permissions. Both paths use the command parser and sandbox.
+The host runs the configured
+validators once before contacting Qwen so it can distinguish a test failure
+from a validator launch or sandbox failure. A launch failure returns
+`status="infrastructure_error"` before any model call and permanently blocks
+that sandbox task without consuming a repair. A preflight test failure is sent
+as bounded context to Qwen.
+
+Validation commands are passed as explicit argv arrays and must start a direct
+executable. Package-manager wrappers (`npm`, `npx`, `yarn`, `pnpm`, `bun`),
+shell wrappers, and `node_modules/.bin` shims are rejected for host validation.
+On macOS, call the resolved Node executable with the real JavaScript entry
+files, for example:
+
+```text
+/opt/homebrew/bin/node mobile/node_modules/typescript/lib/tsc.js --noEmit -p mobile/tsconfig.json
+/opt/homebrew/bin/node mobile/node_modules/jest-cli/bin/jest.js --runInBand --config mobile/jest.config.js
+```
+
+When the model says `done`,
 that means only that it has finished editing. With no required validation
 commands the result is `status="done", validated=false`. With required
 commands, the host runs them sequentially after `done`; only when all return
 zero does the result become `status="validated", validated=true`. A failed
 test or compiler failure is returned to the model as bounded feedback, with at
-most three code repair rounds after the initial check. Command-launch and
+most three code repair rounds after the initial check. The repair budget is
+stored atomically in private, host-owned state and follows the host-issued
+`task_id` bound to a sandbox identity across separate tool calls and process
+restarts. Reusing the same sandbox without an ID resumes the same identity;
+supplying a different or unknown ID is rejected. Concurrent continuations
+share the same three-repair limit. Command-launch and
 sandbox failures are reported as `status="infrastructure_error"` and stop
 without requesting a code repair. A subsequent `done` after any successful
 `replace` or `write` mutation runs the required validation again; model-selected

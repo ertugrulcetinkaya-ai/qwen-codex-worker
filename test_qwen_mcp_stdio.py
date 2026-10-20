@@ -96,7 +96,7 @@ class McpStdioValidationTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn("qwen_agent_status", discovered)
                             properties = discovered["qwen_agent"].inputSchema["properties"]
                             self.assertIn("post_edit_commands", properties)
-                            self.assertNotIn("task_id", properties)
+                            self.assertIn("task_id", properties)
                             self.assertIn("job_timeout_seconds", properties)
                             for passed in (True, False):
                                 sandbox = root / ("pass" if passed else "fail")
