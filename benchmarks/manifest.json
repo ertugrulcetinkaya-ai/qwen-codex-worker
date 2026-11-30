@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "repository": "https://github.com/flutter/samples",
+  "revision": "a858f4701ee4f5c6e645080d2a7eaf1005fd4743",
+  "project": "testing_app",
+  "client_models": {
+    "codex": "gpt-6.1-terra",
+    "claude": "claude-sonnet-5-5"
+  },
+  "effort": "medium",
+  "worker_model": "Qwen3.8-27B-oQ8e-mtp",
+  "worker_profile": "non-thinking",
+  "accept_command": "flutter test --no-pub --reporter expanded test/pilot_favorites_test.dart",
+  "tasks": [
+    {
+      "id": "favorites-idempotence",
+      "class": "single-file behavior fix",
+      "instruction": "Fix Favorites so adding a duplicate and removing an absent item do not change state or notify listeners. Actual adds and removals notify exactly once. Preserve API and order.",
+      "writable": [
+        "lib/models/favorites.dart"
+      ],
+      "source_sha256": "75fc6b7c47072454987b3da8d165cc9c7968fd9165ba0cd6e64df0891122dd85",
+      "test_sha256": "d4974cd79c3043fe0be2bdbc64318beb9a3e858fbe046eb72e752096653f5ef4",
+      "test_fixture": "tasks/favorites_test.dart"
+    }
+  ],
+  "schedule": [
+    [
+      "codex",
+      "direct"
+    ],
+    [
+      "claude",
+      "qwen"
+    ],
+    [
+      "codex",
+      "qwen"
+    ],
+    [
+      "claude",
+      "direct"
+    ]
+  ],
+  "prepared_project_sha256": "3b7de97e4b9810fb27b8595e31db32e1ddeed20c2ef4af14e04ddd6cc259ebb2",
+  "prepared_project_hash_scopes": [
+    "lib",
+    "pubspec.yaml",
+    "pubspec.lock",
+    ".pilot-deps"
+  ],
+  "worker_source_sha256": {
+    "qwen_agent_profiles.py": "6e52ac9aeccf961008aa1e5a20ffec98219ee3161a792102cb11e8bc15b9a43b",
+    "qwen_agent.py": "d681128c7dc63d28b8eb3644ef80926cf035abf8898c692fb97a79e2aa699502",
+    "qwen_worker_server.py": "83a028cdf4b65a1233957daf9c2a336ae5da9f5216462c984c4f29b604ba79a2",
+    "qwen_handoff.py": "ef81280f952c4c2a1abe06fe05cf0c58edbf98dd373b6d1d9fbeb66886d7e2c7"
+  }
+}
