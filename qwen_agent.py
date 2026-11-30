@@ -92,6 +92,7 @@ from qwen_worker_server import (
     _bounded_stream_text,
     _configured_base_url,
     _elapsed_ms,
+    _generation_memory_hint,
     _metadata,
     _preflight,
     _read_bounded_response_excerpt,
@@ -4436,6 +4437,12 @@ async def _parse_agent_stream(
     )
 
 
+class AgentGenerationHTTPError(RuntimeError):
+    def __init__(self, message: str, status_code: int, model: str) -> None:
+        self.memory_hint = _generation_memory_hint(status_code, model)
+        super().__init__(message + self.memory_hint)
+
+
 async def _generate_agent_turn(
     client: httpx.AsyncClient,
     base_url: str,
@@ -4509,12 +4516,14 @@ async def _generate_agent_turn(
                         if should_retry:
                             prefill_memory_retries += 1
                             continue
-                        raise RuntimeError(
+                        raise AgentGenerationHTTPError(
                             f"AGENT_GENERATION_HTTP attempts="
                             f"{generation_request_attempts} "
                             f"generation_token_cap={token_cap} "
                             f"prefill_memory_retries={prefill_memory_retries} "
-                            f"status={response.status_code}: {excerpt}"
+                            f"status={response.status_code}: {excerpt}",
+                            response.status_code,
+                            model,
                         )
                     warning_header = response.headers.get("warning", "").casefold()
                     response_format_warning = bool(
@@ -6130,6 +6139,8 @@ async def _run_qwen_agent_impl(
                 "reasoned code repair rounds."
             ),
         }.get(kind, f"Agent execution failed during {current_stage}.")
+        if isinstance(exc, AgentGenerationHTTPError):
+            failure_reason += exc.memory_hint
         elapsed_ms = _elapsed_ms(started)
         failure_result = AgentResult(
             status=failure_status,

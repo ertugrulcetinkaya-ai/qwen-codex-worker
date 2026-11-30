@@ -440,6 +440,56 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     client, "http://qwen.test/v1", DEFAULT_MODEL, sleep=_no_sleep
                 )
 
+    async def test_preflight_507_has_no_generation_hint(self):
+        async def handler(request):
+            self.assertEqual(request.url.path, "/v1/models")
+            return httpx.Response(507, text="insufficient storage")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                RuntimeError, "PREFLIGHT_HTTP.*status=507.*insufficient storage$"
+            ):
+                await _preflight(
+                    client, "http://qwen.test/v1", DEFAULT_MODEL, sleep=_no_sleep
+                )
+
+    async def test_patch_and_agent_generation_memory_hints(self):
+        from qwen_agent import _generate_agent_turn
+
+        for status, model, expected in (
+            (507, DEFAULT_MODEL, "qwen4_ple_ssd_offload=true"),
+            (507, "Qwen3.8-27B-oQ8e-mtp", "memory ceiling or use a smaller model"),
+            (503, DEFAULT_MODEL, None),
+        ):
+            async def handler(request):
+                self.assertEqual(request.url.path, "/v1/chat/completions")
+                self.assertEqual(json.loads(request.content)["model"], model)
+                return httpx.Response(status, text="unavailable")
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                for generate, prompt in (
+                    (_generate_stream, "fixture"),
+                    (_generate_agent_turn, [{"role": "user", "content": "fixture"}]),
+                ):
+                    with self.subTest(status=status, model=model, path=generate.__name__):
+                        with self.assertRaisesRegex(
+                            RuntimeError, rf"GENERATION_HTTP.*status={status}.*unavailable"
+                        ) as raised:
+                            await generate(client, "http://qwen.test/v1", model, prompt, sleep=_no_sleep)
+                        message = str(raised.exception)
+                        if expected:
+                            self.assertIn(expected, message)
+                        else:
+                            self.assertTrue(message.endswith("unavailable"), message)
+                        if status == 507 and model == DEFAULT_MODEL:
+                            self.assertIn("oMLX.app 0.7.0 (build 2987)", message)
+                            self.assertIn("which omlx", message)
+                            self.assertIn("iogpu.wired_limit_mb >= 86016", message)
+                        else:
+                            self.assertNotIn("qwen4_ple_ssd_offload", message)
+
     async def test_preflight_connection_failure_then_successful_retry(self):
         calls = 0
 

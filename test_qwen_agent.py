@@ -5080,6 +5080,23 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(request_caps, [qwen_agent.MAX_OUTPUT_TOKENS, 2048])
 
+    async def test_generation_507_hint_reaches_structured_agent_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "example.txt").write_text("fixture", encoding="utf-8")
+            error = qwen_agent.AgentGenerationHTTPError(
+                "AGENT_GENERATION_HTTP attempts=1 status=507: PRIVATE_EXCERPT_FIXTURE",
+                507,
+                DEFAULT_MODEL,
+            )
+            with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
+                 mock.patch("qwen_agent._generate_agent_turn", side_effect=error):
+                with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+                    await run_qwen_agent("fixture", directory, ["example.txt"])
+            result = raised.exception.result
+            self.assertEqual(result.status, "infrastructure_error")
+            self.assertIn("qwen4_ple_ssd_offload=true", result.failure_reason)
+            self.assertNotIn("PRIVATE_EXCERPT_FIXTURE", result.failure_reason)
+
     async def test_failed_prefill_retry_counts_are_logged(self):
         async def fail_generation(*_args, **_kwargs):
             raise RuntimeError(

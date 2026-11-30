@@ -117,6 +117,21 @@ and proxy environment variables are not supported; model traffic is direct to
 the validated loopback endpoint.
 
 For oMLX, `QWEN_MODEL` selects the model identifier returned by `/v1/models`.
+The default is `Qwen3.8-Flash-Next-oQ4e-mtp`. It requires:
+
+- oMLX.app 0.7.0 (build 2987) or newer. Run `which omlx` to verify which
+  installation your shell uses. Homebrew oMLX 0.6.3rc2 lacks Qwen4-Exp PLE SSD support.
+- `qwen4_ple_ssd_offload=true` in the Flash-Next model settings.
+- `iogpu.wired_limit_mb >= 86016`. Check it with `sysctl iogpu.wired_limit_mb`.
+  mmap mode needs about 78.0 GB, which exceeds the 77.76 GB macOS default limit.
+
+To use the fallback model, set `QWEN_MODEL=Qwen3.8-27B-oQ8e-mtp` in the worker
+environment.
+
+An HTTP 507 from `/v1/chat/completions` includes a model-specific diagnostic.
+For Flash-Next it lists the requirements above. For other models it suggests
+checking the oMLX memory ceiling or using a smaller model.
+
 The worker reads `auth.api_key` from `~/.omlx/settings.json` at startup, requires
 that file to be owned by the current user and inaccessible to group/other users,
 and sends it only as an in-memory Bearer header to `/v1/models` and

@@ -1168,6 +1168,18 @@ async def _parse_chat_completion_stream(
     )
 
 
+def _generation_memory_hint(status_code: int, model: str) -> str:
+    if status_code != 507:
+        return ""
+    if "flash-next" in model.casefold():
+        return (
+            " Flash-Next requires oMLX.app 0.7.0 (build 2987) or newer "
+            "(check which omlx), qwen4_ple_ssd_offload=true, "
+            "and iogpu.wired_limit_mb >= 86016."
+        )
+    return " Check the oMLX memory ceiling or use a smaller model."
+
+
 async def _generate_stream(
     client: httpx.AsyncClient,
     base_url: str,
@@ -1213,6 +1225,7 @@ async def _generate_stream(
                     raise RuntimeError(
                         f"GENERATION_HTTP attempts={attempts} status={response.status_code} "
                         f"headers_ms={headers_ms}: {excerpt}"
+                        f"{_generation_memory_hint(response.status_code, model)}"
                     )
                 return (
                     await _parse_chat_completion_stream(
