@@ -42,6 +42,57 @@ written to the project.
 
 The v3 agent never asks Qwen for a unified diff and never invokes `git apply`.
 
+## Managed handoffs
+
+`qwen_handoff_prepare`, `qwen_handoff_run`, `qwen_handoff_apply`, and
+`qwen_handoff_cleanup` expose the same host operations as `qwen-handoff` JSON
+stdin. The caller explicitly chooses the target and `snapshot_paths`: include
+every source, existing local edit, untracked input, and acceptance test needed
+by the task. Paths are target-relative; symlinks, `.git`, and sensitive path
+components are rejected. The host snapshots the selected bytes and Git HEAD,
+including uncommitted and untracked files. `write_paths` and `read_only` are
+model scopes; `validation_commands`, `validation_read_paths`, and
+`validation_output_paths` are the trusted host test contract. Every scope must
+be covered by `snapshot_paths`. At least one final validation command is required.
+
+Prepare returns a handoff ID and baseline ID. Run uses the existing sandbox
+agent and, only after host validation passes, returns changed paths, the complete
+patch path, and its SHA-256. Read and review that patch before a separate apply
+request. Apply requires the reviewed SHA-256 and rejects a changed selected
+target or changed HEAD, leaving the patch available. Reapplying is rejected.
+The check is optimistic: unrelated programs that do not cooperate with the
+handoff lock must not edit the target during the final check and application.
+Resume uses the same host copy and original baseline; interruption keeps the
+handoff for later resume. Cleanup explicitly removes only the host-owned handoff,
+not the target. Empty-directory and directory-mode changes cannot be represented
+by Git patches and are rejected. Changed files must have mode 0644 or 0755, the
+permissions represented by Git patches; other modes are rejected before target
+application. Selected snapshots are limited to 5,000
+paths and 128 MB.
+
+The default validation sandbox denies network access. A trusted recipe may
+explicitly set `validation_loopback=true` for tools such as Flutter's test
+runner. It allows loopback binding and connections to **all local TCP ports**
+for host validation only; model-selected commands remain network-denied and
+non-loopback network remains denied. Enable it only when the chosen validation
+code and the local services are trusted. Flutter validation additionally gets
+metadata-only access to the installed Flutter tool's public pub-cache
+`pubspec.yaml` files, so it can recognize cached tool dependencies; source
+content in that cache is not granted. [macOS sandbox reference](https://github.com/anthropics/sandbox-runtime/blob/main/src/sandbox/macos-sandbox-utils.ts)
+
+The CLI accepts the operation and its arguments as a JSON object on stdin. For
+example, prepare, then run in separate invocations:
+
+```sh
+printf '%s' '{"action":"prepare","target":"/absolute/project","task":"Fix the bug","write_paths":["src"],"read_only":["tests"],"snapshot_paths":["src","tests"],"validation_commands":["python -m unittest"],"validation_read_paths":["src","tests"],"validation_output_paths":[]}' | ./qwen-handoff
+printf '%s' '{"action":"run","job_id":"HANDOFF_ID"}' | ./qwen-handoff
+```
+
+After reviewing the returned patch, use `{"action":"apply","job_id":"...",
+"patch_sha256":"..."}`; cleanup uses `{"action":"cleanup","job_id":"..."}`.
+MCP uses the equivalent `handoff_id` argument. `run` accepts `resume=true` after
+interruption. Generated validation output directories are excluded from patches.
+
 Before `qwen-patch` returns a unified diff, its validator checks every file
 header against the canonical repository-relative files supplied by the caller.
 Only same-file modifications are accepted. New files, deletions, renames,
@@ -80,6 +131,109 @@ The dedicated virtual environment is `.venv`. Codex launches the server with:
 .venv/bin/python
 qwen_worker_server.py
 ```
+
+The `qwen-patch` executable exposes the same worker through strict JSON on stdin:
+
+```sh
+echo '{"task":"Change alpha to beta","repo_root":"/tmp/example","files":["example.txt"]}' \
+  | qwen-patch
+```
+
+It also accepts `--request-file /path/to/request.json`. Successful output is only the worker's
+final response on stdout, with a terminal newline added when required for a valid text diff.
+Invalid requests and worker failures produce a diagnostic on stderr and a nonzero exit status.
+
+Patch generation uses a mechanical non-thinking profile by default, including a 4096-token output
+guard. Both generation paths enforce a client-side bounded SSE transport: at most 2,000,000 raw
+stream bytes, 10,000 SSE event blocks, 256,000 bytes per event, and 300 seconds from request start
+through headers, retries, and stream completion. Patch final content is capped at 512,000 characters
+and 2,000,000 UTF-8 bytes; agent final action text is capped at 20,000 characters and 80,000 bytes.
+Hidden reasoning is never returned and is capped at 200,000 characters and 800,000 bytes. Non-2xx
+streaming error bodies are read only up to 4,096 bytes. Any limit, malformed stream, deadline, or
+mid-stream failure fails the generation closed without returning partial output; only connection
+failures explicitly approved by the operation policy are retried. The parser accepts blank lines, CRLF, comments/heartbeats,
+and multiple `data:` fields, and treats `[DONE]` as terminal. Set `QWEN_DEBUG=1` to emit bounded
+generation telemetry on stderr while keeping stdout diff-only.
+
+Preflight model discovery is an idempotent GET and may retry bounded transient transport failures.
+Generation is a POST: only failures known to occur before the request can reach the model server
+(`ConnectTimeout` and `PoolTimeout`) may retry, within the same 300-second invocation deadline.
+Generation requests are never retried after an ambiguous send/read failure, HTTP response, stream
+failure, or client-enforced limit, so a server-side inference cannot be duplicated by transport
+recovery.
+
+## Register the same checkout in both clients
+
+Replace `/absolute/path/to/qwen-codex-worker` below with the same checkout in
+both registrations. Configure `QWEN_BASE_URL` in the server environment with a
+loopback endpoint; do not put API keys in client configuration. The server
+reads the key from its private settings file as described above.
+
+For Codex, add the following to its MCP configuration (timeouts are seconds):
+
+```toml
+[mcp_servers.qwen_worker]
+command = "/absolute/path/to/qwen-codex-worker/.venv/bin/python"
+args = ["/absolute/path/to/qwen-codex-worker/qwen_worker_server.py"]
+startup_timeout_sec = 30
+tool_timeout_sec = 600
+env = { QWEN_BASE_URL = "http://127.0.0.1:11234/v1" }
+```
+
+For Claude Code, register the same absolute paths in the target project:
+
+```sh
+claude mcp add --scope local --transport stdio qwen_worker \
+  -e QWEN_BASE_URL=http://127.0.0.1:11234/v1 -- \
+  /absolute/path/to/qwen-codex-worker/.venv/bin/python \
+  /absolute/path/to/qwen-codex-worker/qwen_worker_server.py
+MCP_TIMEOUT=30000 MCP_TOOL_TIMEOUT=600000 claude
+```
+
+Claude's timeout environment variables are milliseconds and apply to the
+Claude process. Project-scoped `.mcp.json` can instead specify a per-server
+`timeout` in milliseconds. See [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
+and [Claude MCP configuration](https://code.claude.com/docs/en/mcp).
+
+Start both clients in the target project. Codex reads its applicable `AGENTS.md`
+instructions; Claude uses applicable `CLAUDE.md` instructions according to its
+settings, so explicitly direct Claude to read the target's `AGENTS.md` if those
+rules must also apply. The repository's Qwen skill is an explicitly invoked
+read-only patch workflow; project `AGENTS.md` separately defines automatic
+delegation for this repository and the conditions for using `qwen_agent`.
+
+### Check source and schema before a pilot
+
+From this checkout run:
+
+```sh
+.venv/bin/python check_mcp_identity.py
+# To test a particular client registration's actual command and arguments:
+.venv/bin/python check_mcp_identity.py -- /absolute/path/to/python /absolute/path/to/qwen_worker_server.py
+```
+
+The check starts a fresh stdio process, lists its complete tool schemas, reads
+its `qwen://server/identity` startup source hashes, compares them and its schema
+with a fresh process from this checkout, and prints checkout HEAD plus whether
+those source files are dirty. `source_matches_checkout` and
+`schema_matches_checkout` must both be true; a dirty checkout is identified by its
+hashes, not HEAD alone. Compare the printed `qwen_agent` schema with the tool
+catalog actually visible in each client and restart or re-register a client if
+they differ. The command tests a new process, not a previously running process;
+query that process's identity resource as well when the client supports it.
+The resource is an operational fingerprint, not a cryptographic attestation.
+
+On 2026-11-30, the checkout schema has `post_edit_commands` and no `task_id` input;
+the already attached Codex session still advertised `task_id` and lacked
+`post_edit_commands`. Those catalogs differ; this does not identify the other
+server's installation. A fresh Claude Code session reported both tools and the
+matching field distinction. A fresh Codex CLI session reported both tools, but
+its exposed catalog summary did not show the argument schema, so that client's
+field-level match remains unverified. Refresh and compare before using it for a pilot.
+
+The current checkout also exposes `qwen_agent_status` and the
+`job_timeout_seconds` input; the identity check requires both. `task_id` is an
+output generated for each invocation, rather than a caller-supplied input.
 
 The `qwen-patch` executable exposes the same worker through strict JSON on stdin:
 

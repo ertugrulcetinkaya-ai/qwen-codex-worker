@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -254,6 +255,23 @@ mcp = FastMCP(
         "network-denying command sandbox. Required host validation runs after the model says done."
     ),
 )
+
+
+_IDENTITY_FILES = (
+    "qwen_worker_server.py", "qwen_agent.py", "qwen_agent_profiles.py",
+    "qwen_input_limits.py", "qwen_omlx_auth.py", "qwen_path_policy.py", "qwen_handoff.py", "qwen_task_budget.py",
+)
+_SOURCE_ROOT = Path(__file__).resolve().parent
+_STARTUP_SOURCE_HASHES = {
+    name: hashlib.sha256((_SOURCE_ROOT / name).read_bytes()).hexdigest()
+    for name in _IDENTITY_FILES
+}
+
+
+@mcp.resource("qwen://server/identity")
+def server_identity() -> str:
+    """Identify the source snapshot loaded when this server process started."""
+    return json.dumps({"source_sha256": _STARTUP_SOURCE_HASHES}, sort_keys=True)
 
 
 def _read_supplied_files(repo_root: str, files: list[str]) -> tuple[Path, list[tuple[str, str]]]:
@@ -1492,6 +1510,50 @@ async def qwen_agent_status(sandbox: str) -> dict[str, Any]:
 
     status = get_job_status(_validate_agent_sandbox(sandbox))
     return status if status is not None else {"status": "unknown"}
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def qwen_handoff_prepare(
+    target: str, task: str, write_paths: list[str], read_only: list[str],
+    snapshot_paths: list[str], validation_commands: list[str],
+    validation_read_paths: list[str], validation_output_paths: list[str],
+    validation_loopback: bool = False,
+) -> dict[str, Any]:
+    """Create a handoff from selected project paths and a trusted validation recipe.
+
+    validation_loopback is off by default. If true, host validation can bind and
+    connect to any localhost TCP port; model commands remain network-denied.
+    """
+    from qwen_handoff import prepare
+    return await asyncio.to_thread(prepare, target, task, write_paths, read_only,
+                                   snapshot_paths, validation_commands,
+                                   validation_read_paths, validation_output_paths,
+                                   validation_loopback)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def qwen_handoff_run(
+    handoff_id: str, resume: bool = False, profile: str = "non-thinking",
+    job_timeout_seconds: float = 900,
+) -> dict[str, Any]:
+    """Run or resume the agent and produce a validated review patch."""
+    from qwen_handoff import run
+    return await run(handoff_id, resume=resume, profile=profile,
+                     job_timeout_seconds=job_timeout_seconds)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+async def qwen_handoff_apply(handoff_id: str, patch_sha256: str) -> dict[str, Any]:
+    """Apply a previously reviewed patch if the selected target remains unchanged."""
+    from qwen_handoff import apply
+    return await asyncio.to_thread(apply, handoff_id, patch_sha256)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+async def qwen_handoff_cleanup(handoff_id: str) -> dict[str, str]:
+    """Remove a host-created handoff and its temporary files."""
+    from qwen_handoff import cleanup
+    return await asyncio.to_thread(cleanup, handoff_id)
+
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")
