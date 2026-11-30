@@ -1257,6 +1257,40 @@ class MacOSCommandSandboxIntegrationTests(unittest.TestCase):
             return agent.run_validation_command(qwen_agent._parse_command(command)), agent
         return agent.execute({"action": "run", "command": command}), agent
 
+    def test_same_argv_uses_callers_access_policy(self):
+        (self.root / "model").mkdir()
+        (self.root / "host").mkdir()
+        (self.root / "output").mkdir()
+        (self.root / "model" / "input").write_text("model")
+        (self.root / "host" / "input").write_text("host")
+        code = '''from pathlib import Path
+for name, path, write in [
+    ("model_read", "model/input", False),
+    ("host_read", "host/input", False),
+    ("model_write", "model/result", True),
+    ("host_write", "output/result", True),
+]:
+    try:
+        Path(path).write_text("ok") if write else Path(path).read_text()
+        print(name + "=yes")
+    except OSError:
+        print(name + "=no")
+'''
+        command = self._python_command(code)
+        agent = SandboxAgent(
+            self.root, ["model"], allowed_commands=[command],
+            validation_read_paths=["host"], validation_output_paths=["output"],
+        )
+        policy = qwen_agent.ValidationPolicy.from_commands([command])
+        model = agent.execute({"action": "run", "command": command})
+        host = qwen_agent.ValidationRunner(agent, policy).run()[0]
+        self.assertTrue(model["ok"], model)
+        self.assertTrue(host.passed, host)
+        for value in ("model_read=yes", "host_read=no", "model_write=yes", "host_write=no"):
+            self.assertIn(value, model["stdout"])
+        for value in ("model_read=no", "host_read=yes", "model_write=no", "host_write=yes"):
+            self.assertIn(value, host.stdout)
+
     def test_validation_writes_only_declared_generated_directory(self):
         generated = self.root / "build-output"
         generated.mkdir()
@@ -2592,11 +2626,10 @@ class AgentValidationConversationTests(unittest.TestCase):
         self.assertFalse(state.repair_required)
         self.assertEqual(state.phase, ValidationPhase.EDITING)
 
-    def test_required_validation_pass_clears_repair_requirement(self):
+    def test_empty_host_validation_never_passes(self):
         state = qwen_agent.ValidationState()
-        state.finish_round((ValidationResult("git diff", 1, "", ""),), 0)
-        state.mark_required_validation_passed()
-        self.assertFalse(state.repair_required)
+        self.assertFalse(state.finish_round((), 0))
+        self.assertTrue(state.repair_required)
 
     def test_old_validation_output_is_compacted_but_metadata_survives(self):
         conversation = AgentConversation(
@@ -2788,9 +2821,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                 ["example.txt"],
                 allowed_commands=[self.validation_command],
             )
-            policy = qwen_agent.ValidationPolicy.from_commands(
-                [self.validation_command], agent.allowed_commands
-            )
+            policy = qwen_agent.ValidationPolicy.from_commands([self.validation_command])
             runner = qwen_agent.ValidationRunner(agent, policy)
             with mock.patch(
                 "qwen_agent._discover_command_sandbox",
@@ -2947,23 +2978,30 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(self.last_fake_sandbox.calls), 1)
 
-    async def test_successful_required_test_allows_done_after_failure(self):
+    async def test_one_model_pass_does_not_clear_other_host_failure(self):
+        messages = []
         result, fake_sandbox = await self.invoke(
             [
                 {"action": "done", "summary": "first attempt"},
                 {"action": "run", "command": self.validation_command},
-                {"action": "done", "summary": "required test passed"},
+                {"action": "done", "summary": "partial pass"},
+                {"action": "replace", "path": "example.txt", "old": "bad", "new": "good"},
+                {"action": "done", "summary": "repaired"},
             ],
-            [(1, "host failure", ""), (0, "model pass", ""), (0, "host pass", "")],
+            [(0, "first host pass", ""), (1, "second host failure", ""),
+             (0, "model pass", ""), (0, "first edit pass", ""),
+             (0, "second edit pass", ""), (0, "first final pass", ""),
+             (0, "second final pass", "")],
             allowed_commands=[self.validation_command],
-            validation_commands=[self.validation_command],
-            max_actions=3,
+            validation_commands=[self.validation_command, "git status"],
+            max_actions=5, capture_messages=messages,
         )
 
         self.assertTrue(result.validated)
         self.assertEqual(result.validation_rounds, 2)
         self.assertEqual(result.validation_failures, 1)
-        self.assertEqual(len(fake_sandbox.calls), 3)
+        self.assertEqual(len(fake_sandbox.calls), 7)
+        self.assertIn("validation_repair_required", messages[3][-1]["content"])
 
     async def test_failure_fix_pass_completes_as_validated(self):
         result, fake_sandbox = await self.invoke(
@@ -3325,22 +3363,16 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                         validation_commands=["curl https://example.com"],
                     )
 
-    async def test_validation_command_must_be_in_exact_allowed_allowlist(self):
-        async def fail_model(*_args, **_kwargs):
-            raise AssertionError("model must not be called")
-
-        with tempfile.TemporaryDirectory() as directory:
-            with mock.patch(
-                "qwen_agent._generate_agent_turn", new=fail_model
-            ):
-                with self.assertRaisesRegex(AgentError, "not in the allowed"):
-                    await run_qwen_agent(
-                        "task",
-                        directory,
-                        ["example.txt"],
-                        allowed_commands=["git diff"],
-                        validation_commands=["git status"],
-                    )
+    async def test_host_only_validation_command_is_not_model_allowlisted(self):
+        result, sandbox = await self.invoke(
+            [{"action": "run", "command": self.validation_command},
+             {"action": "done", "summary": "finished"}],
+            [(0, "", "")], allowed_commands=[],
+            validation_commands=[self.validation_command],
+        )
+        self.assertEqual(result.status, "validated")
+        self.assertEqual(len(sandbox.calls), 1)
+        self.assertTrue(sandbox.calls[0][1]["access_policy"].validation)
 
     async def test_validation_round_limit_is_bounded(self):
         with self.assertRaisesRegex(RuntimeError, "AGENT_VALIDATION_LIMIT"):
@@ -3584,6 +3616,50 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         self.endpoint_environment.stop()
+
+    async def test_sensitive_scopes_rejected_before_model_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env.fixture").write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+            (root / "alias.txt").symlink_to(".env.fixture")
+            (root / "normal.py").write_text("value = 1\n", encoding="utf-8")
+            for path in (".env.fixture", "alias.txt"):
+                for field in ("allow", "read_only"):
+                    with self.subTest(path=path, field=field):
+                        stderr = io.StringIO()
+                        allow = [path] if field == "allow" else ["normal.py"]
+                        read_only = [path] if field == "read_only" else []
+                        with mock.patch("qwen_agent._generate_agent_turn", new=mock.AsyncMock()) as generate, \
+                             mock.patch("qwen_agent._preflight", new=mock.AsyncMock()) as preflight, \
+                             mock.patch("qwen_agent.read_bounded_file") as read, \
+                             contextlib.redirect_stderr(stderr):
+                            with self.assertRaisesRegex(AgentError, "forbidden path") as raised:
+                                await run_qwen_agent("task", directory, allow, read_only=read_only)
+                        generate.assert_not_called()
+                        preflight.assert_not_called()
+                        read.assert_not_called()
+                        self.assertNotIn("SYNTHETIC_PRIVATE_VALUE", str(raised.exception))
+                        self.assertNotIn("SYNTHETIC_PRIVATE_VALUE", stderr.getvalue())
+
+    async def test_normal_scope_reaches_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "normal.py").write_text("value = 1\n", encoding="utf-8")
+            responses = [
+                AgentGeneration('{"action":"read","path":"normal.py"}', 1, 0, 1),
+                AgentGeneration('{"action":"done","summary":"done"}', 1, 0, 1),
+            ]
+            messages_seen = []
+
+            async def generate_turn(_client, _base, _model, messages, **_kwargs):
+                messages_seen.append(messages)
+                return responses.pop(0)
+
+            with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
+                 mock.patch("qwen_agent._generate_agent_turn", new=generate_turn):
+                result = await run_qwen_agent("task", directory, ["normal.py"])
+            self.assertEqual(result.status, "done")
+            self.assertEqual(len(messages_seen), 2)
+            self.assertIn("value = 1", str(messages_seen[-1]))
 
     async def test_discovery_limit_keeps_history_bounded_and_telemetry_private(self):
         sizes = []

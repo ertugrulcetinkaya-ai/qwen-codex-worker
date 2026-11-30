@@ -37,6 +37,42 @@ from qwen_worker_server import (
 )
 
 
+class PatchSensitiveSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sensitive_paths_rejected_before_reads_or_model_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env.fixture").write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+            (root / "alias.txt").symlink_to(".env.fixture")
+            (root / "normal.py").write_text("value = 1\n", encoding="utf-8")
+            (root / "secrets").mkdir()
+            for path in (".env.fixture", "alias.txt", "secrets/../normal.py"):
+                with self.subTest(path=path):
+                    stderr = io.StringIO()
+                    with mock.patch("qwen_worker_server.read_bounded_file") as read, \
+                         mock.patch("qwen_worker_server._build_prompt") as prompt, \
+                         mock.patch("qwen_worker_server._generate_stream") as generate, \
+                         contextlib.redirect_stderr(stderr):
+                        with self.assertRaisesRegex(ValueError, "forbidden path") as raised:
+                            await qwen_patch("task", directory, ["normal.py", path])
+                    read.assert_not_called()
+                    prompt.assert_not_called()
+                    generate.assert_not_called()
+                    self.assertNotIn("SYNTHETIC_PRIVATE_VALUE", str(raised.exception))
+                    self.assertNotIn("SYNTHETIC_PRIVATE_VALUE", stderr.getvalue())
+
+    async def test_normal_source_reaches_patch_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "normal.py").write_text("value = 1\n", encoding="utf-8")
+            diff = "--- a/normal.py\n+++ b/normal.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+            with mock.patch("qwen_worker_server._configured_base_url", return_value="http://localhost"), \
+                 mock.patch("qwen_worker_server._preflight", new=mock.AsyncMock()), \
+                 mock.patch("qwen_worker_server._generate_stream", new=mock.AsyncMock(return_value=(diff, 1))) as generate, \
+                 mock.patch("qwen_worker_server._omlx_api_headers", return_value={}):
+                result = await qwen_patch("task", directory, ["normal.py"])
+            self.assertEqual(result, diff)
+            self.assertIn("value = 1", generate.await_args.args[3])
+
+
 class EndpointConfigurationTests(unittest.TestCase):
     def configured(self, value):
         with mock.patch.dict("os.environ", {"QWEN_BASE_URL": value}):
@@ -112,6 +148,20 @@ class EndpointConfigurationTests(unittest.TestCase):
 
 
 class AgentMcpToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_only_validation_is_forwarded_without_model_commands(self):
+        runner = mock.AsyncMock(
+            return_value=mock.Mock(as_dict=mock.Mock(return_value={"status": "validated"}))
+        )
+        with tempfile.TemporaryDirectory(prefix="qwen-mcp-agent-") as parent:
+            sandbox = Path(parent, "task-001")
+            sandbox.mkdir()
+            with mock.patch("qwen_agent.run_qwen_agent", new=runner):
+                await qwen_agent(task="Verify", sandbox=str(sandbox),
+                                 allow=["example.py"],
+                                 validation_commands=["git diff"])
+        self.assertIsNone(runner.await_args.kwargs["allowed_commands"])
+        self.assertEqual(runner.await_args.kwargs["validation_commands"], ["git diff"])
+
     async def test_direct_edit_tool_forwards_scopes_and_host_validation(self):
         class FakeAgentResult:
             @staticmethod

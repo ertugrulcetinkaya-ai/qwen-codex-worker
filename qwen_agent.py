@@ -53,6 +53,8 @@ from qwen_input_limits import (
     validate_text,
 )
 from qwen_omlx_auth import api_headers as _omlx_api_headers
+from qwen_path_policy import FORBIDDEN_BASENAMES
+from qwen_path_policy import is_forbidden_path as _is_forbidden_path
 from qwen_worker_server import (
     DEFAULT_MODEL,
     HTTP_TIMEOUT,
@@ -309,17 +311,6 @@ def _edit_response_format_for_paths(
             alternative["properties"]["path"]["enum"] = paths
     return response_format
 
-FORBIDDEN_BASENAMES = frozenset(
-    {
-        "credentials",
-        "credentials.json",
-        "passwords",
-        "secrets",
-        "secrets.json",
-        "tokens",
-        "tokens.json",
-    }
-)
 FORBIDDEN_COMMANDS = frozenset(
     {
         "bash",
@@ -1243,14 +1234,6 @@ def _within(root: Path, candidate: Path) -> bool:
     return True
 
 
-def _is_forbidden_path(relative: str) -> bool:
-    for part in Path(relative).parts:
-        lowered = part.lower()
-        if lowered.startswith(".env") or lowered in FORBIDDEN_BASENAMES:
-            return True
-    return False
-
-
 def _canonical_relative(
     root: Path,
     resolved: Path,
@@ -1362,7 +1345,6 @@ class SandboxAgent:
         self.allowed_commands = tuple(
             self._parse_allowed_command(command) for command in allowed_commands
         )
-        self.validation_command_argvs: tuple[tuple[str, ...], ...] = ()
         # This is authorization state, not conversation state.  The digest is
         # of the raw bytes returned by a complete explicit read.
         self.fully_observed_files: dict[str, str] = {}
@@ -2699,14 +2681,10 @@ class SandboxAgent:
         argv = _parse_command(command)
         if not _command_allowed(argv, self.allowed_commands):
             raise AgentError(f"command is not allowlisted: {command}")
-        return self._run_command_argv(
-            argv,
-            validation=argv in self.validation_command_argvs,
-        )
+        return self._run_command_argv(argv, validation=False)
 
     def run_validation_command(self, argv: tuple[str, ...]) -> dict[str, Any]:
-        if not _command_allowed(argv, self.allowed_commands):
-            raise AgentError("validation command is not allowlisted")
+        # Only the host's ValidationRunner calls this path with parsed policy argv.
         return self._run_command_argv(argv, validation=True)
 
     def execute(self, action: dict[str, Any]) -> dict[str, Any]:
@@ -2874,9 +2852,6 @@ class ValidationState:
         self.validated_generation = None
         self.repair_required = False
 
-    def mark_required_validation_passed(self) -> None:
-        self.repair_required = False
-
     def finish_post_edit_check(
         self,
         results: Iterable[ValidationResult],
@@ -2886,8 +2861,8 @@ class ValidationState:
         self.failures_total += sum(not result.passed for result in self.last_results)
         self.mutation_generation = generation
         if self.last_results and all(result.passed for result in self.last_results):
-            self.phase = ValidationPhase.VALIDATED
-            self.validated_generation = generation
+            self.phase = ValidationPhase.EDITING
+            self.validated_generation = None
             self.repair_required = False
             return True
         self.phase = ValidationPhase.FAILED
@@ -2940,7 +2915,6 @@ class ValidationPolicy:
     def from_commands(
         cls,
         commands: Iterable[str] | None,
-        allowed_commands: tuple[tuple[str, ...], ...],
     ) -> "ValidationPolicy":
         if commands is None:
             return cls(())
@@ -2958,15 +2932,9 @@ class ValidationPolicy:
                 MAX_VALIDATION_COMMANDS,
                 "count",
             )
-        allowed = set(allowed_commands)
         parsed: list[tuple[str, ...]] = []
         for command in requested:
             argv = _parse_command(command)
-            if argv not in allowed:
-                raise AgentError(
-                    "validation command is not in the allowed command allowlist: "
-                    + shlex.join(argv)
-                )
             parsed.append(argv)
         return cls(tuple(parsed))
 
@@ -4412,13 +4380,12 @@ async def run_qwen_agent(
             read_only_scopes=len(read_only_values),
         )
         validation_policy = ValidationPolicy.from_commands(
-            validation_command_values, agent.allowed_commands
+            validation_command_values
         )
         if (validation_read_values or validation_output_values) and not validation_policy.commands:
             raise AgentError(
                 "validation read/output paths require a validation command"
             )
-        agent.validation_command_argvs = validation_policy.commands
         if resume and not validation_policy.commands:
             raise AgentError("resume requires at least one host validation command")
         validation_state = ValidationState()
@@ -4816,8 +4783,7 @@ async def run_qwen_agent(
                         "error": (
                             "validation_repair_required: a required host check "
                             "failed after the last code state. Make a relevant "
-                            "in-scope change or run the failing required "
-                            "validation command successfully before finishing."
+                            "in-scope change before finishing."
                         ),
                     }
                     _diagnostic(
@@ -5025,18 +4991,6 @@ async def run_qwen_agent(
                                 returncode=failed_post_edit_result.returncode,
                                 mutation_generation=agent.mutation_generation,
                             )
-                elif (
-                    validation_state.repair_required
-                    and action.get("action") == "run"
-                    and result.get("ok") is True
-                ):
-                    try:
-                        command_argv = _parse_command(action.get("command"))
-                    except AgentError:
-                        command_argv = ()
-                    if command_argv in validation_policy.commands:
-                        validation_state.mark_required_validation_passed()
-
                 repeat_count = progress_guard.observe(
                     action,
                     result,

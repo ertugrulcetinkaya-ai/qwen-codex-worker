@@ -42,6 +42,7 @@ from qwen_input_limits import (
     validate_text,
 )
 from qwen_omlx_auth import api_headers as _omlx_api_headers
+from qwen_path_policy import is_forbidden_path
 
 DEFAULT_BASE_URL: str | None = None
 DEFAULT_MODEL = "Qwen3.8-Flash-Next-oQ4e-mtp"
@@ -283,17 +284,22 @@ def _read_supplied_files(repo_root: str, files: list[str]) -> tuple[Path, list[t
     total_bytes = 0
     supplied: list[tuple[str, str]] = []
     seen: set[Path] = set()
+    selected: list[tuple[str, Path, str]] = []
 
     for relative_name in files:
         relative_path = Path(relative_name)
         if relative_path.is_absolute():
             raise ValueError(f"file path must be repository-relative: {relative_name!r}")
+        if is_forbidden_path(relative_name):
+            raise ValueError(f"forbidden path: {relative_name!r}")
 
         resolved = (root / relative_path).resolve(strict=True)
         try:
             normalized = resolved.relative_to(root).as_posix()
         except ValueError as exc:
             raise ValueError(f"file path escapes repo_root: {relative_name!r}") from exc
+        if is_forbidden_path(normalized):
+            raise ValueError(f"forbidden path: {relative_name!r}")
 
         if resolved in seen:
             raise ValueError(f"duplicate file path: {relative_name!r}")
@@ -302,6 +308,9 @@ def _read_supplied_files(repo_root: str, files: list[str]) -> tuple[Path, list[t
         if not resolved.is_file():
             raise ValueError(f"path is not a regular file: {relative_name!r}")
 
+        selected.append((relative_name, resolved, normalized))
+
+    for relative_name, resolved, normalized in selected:
         remaining_bytes = MAX_SOURCE_BYTES - total_bytes
         file_size = resolved.stat().st_size
         if file_size > remaining_bytes:
