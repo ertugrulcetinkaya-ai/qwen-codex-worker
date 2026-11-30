@@ -106,6 +106,7 @@ def main():
     parser.add_argument('--upstream-checkout', required=True, type=Path)
     parser.add_argument('--results', required=True, type=Path)
     parser.add_argument('--only', choices=['codex-direct', 'codex-qwen', 'claude-direct', 'claude-qwen'], action='append')
+    parser.add_argument('--validation-loopback-port', type=int, action='append', default=[])
     args = parser.parse_args()
     rev = subprocess.check_output(['git', '-C', str(args.upstream_checkout), 'rev-parse', 'HEAD'], text=True).strip()
     if rev != MANIFEST['revision']:
@@ -137,7 +138,7 @@ def main():
         request = {'target': str(target), 'task': TASK['instruction'], 'write_paths': TASK['writable'],
                    'read_only': ['test/pilot_favorites_test.dart'], 'snapshot_paths': SNAPSHOT,
                    'validation_commands': [command], 'validation_read_paths': SNAPSHOT,
-                   'validation_output_paths': ['.dart_tool', 'build'], 'validation_loopback': True}
+                   'validation_output_paths': ['.dart_tool', 'build'], 'validation_loopback_ports': args.validation_loopback_port}
         common = 'Task: ' + TASK['instruction'] + ' Work only inside this disposable project. The independent acceptance command is: ' + command + '. Run it on the target and report the result. Do not change the acceptance test.'
         if arm == 'qwen':
             prompt = (common + ' Use the qwen_worker MCP managed handoff: call qwen_handoff_prepare with exactly ' + json.dumps(request) +

@@ -1516,18 +1516,18 @@ async def qwen_handoff_prepare(
     target: str, task: str, write_paths: list[str], read_only: list[str],
     snapshot_paths: list[str], validation_commands: list[str],
     validation_read_paths: list[str], validation_output_paths: list[str],
-    validation_loopback: bool = False,
+    validation_loopback_ports: list[int] | None = None,
 ) -> dict[str, Any]:
     """Create a handoff from selected project paths and a trusted validation recipe.
 
-    validation_loopback is off by default. If true, host validation can bind and
-    connect to any localhost TCP port; model commands remain network-denied.
+    validation_loopback_ports defaults to empty and grants only the listed local
+    TCP ports to host validation. The QWEN_BASE_URL port is always excluded.
     """
     from qwen_handoff import prepare
     return await asyncio.to_thread(prepare, target, task, write_paths, read_only,
                                    snapshot_paths, validation_commands,
                                    validation_read_paths, validation_output_paths,
-                                   validation_loopback)
+                                   validation_loopback_ports)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))

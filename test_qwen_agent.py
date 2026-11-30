@@ -1793,16 +1793,27 @@ for name, path, write in [
         with self.assertRaises(socket.timeout):
             listener.accept()
 
-    def test_loopback_opt_in_is_host_only_and_external_network_stays_denied(self):
+    def test_loopback_ports_allow_host_tcp_but_deny_model_endpoint(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         port = listener.getsockname()[1]
+        model_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(model_listener.close)
+        model_listener.bind(("127.0.0.1", 0))
+        model_listener.listen(1)
+        model_port = model_listener.getsockname()[1]
+        env = {"QWEN_BASE_URL": f"http://127.0.0.1:{model_port}/v1"}
         command = self._python_command(
             "import socket\n"
             f"s=socket.create_connection(('127.0.0.1',{port}),timeout=2)\n"
             "s.close()\n"
+            "try:\n"
+            f" socket.create_connection(('127.0.0.1',{model_port}),timeout=1).close()\n"
+            " print('MODEL_ENDPOINT_ALLOWED')\n"
+            "except OSError:\n"
+            " print('MODEL_ENDPOINT_DENIED')\n"
             "try:\n"
             " socket.create_connection(('203.0.113.1',443),timeout=1)\n"
             " print('EXTERNAL_ALLOWED')\n"
@@ -1815,12 +1826,17 @@ for name, path, write in [
             "except OSError:\n"
             " print('UDP_DENIED')\n"
         )
-        agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command],
-                             _validation_loopback=True)
-        model = agent.execute({"action": "run", "command": command})
-        self.assertFalse(model["ok"], model)
-        host = agent.run_validation_command(qwen_agent._parse_command(command))
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(AgentError, "QWEN_BASE_URL port"):
+                SandboxAgent(self.root, ["input.txt"], _validation_loopback_ports=(port, model_port))
+            agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command],
+                                 _validation_loopback_ports=(port,))
+            model = agent.execute({"action": "run", "command": command})
+            self.assertFalse(model["ok"], model)
+            host = agent.run_validation_command(qwen_agent._parse_command(command))
         self.assertTrue(host["ok"], host)
+        self.assertIn("MODEL_ENDPOINT_DENIED", host["stdout"])
+        self.assertNotIn("MODEL_ENDPOINT_ALLOWED", host["stdout"])
         self.assertIn("EXTERNAL_DENIED", host["stdout"])
         self.assertNotIn("EXTERNAL_ALLOWED", host["stdout"])
         self.assertIn("UDP_DENIED", host["stdout"])

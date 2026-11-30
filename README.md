@@ -70,12 +70,11 @@ permissions represented by Git patches; other modes are rejected before target
 application. Selected snapshots are limited to 5,000
 paths and 128 MB.
 
-The default validation sandbox denies network access. A trusted recipe may
-explicitly set `validation_loopback=true` for tools such as Flutter's test
-runner. It allows loopback binding and connections to **all local TCP ports**
-for host validation only; model-selected commands remain network-denied and
-non-loopback network remains denied. Enable it only when the chosen validation
-code and the local services are trusted. Flutter validation additionally gets
+The default validation sandbox denies network access. A trusted recipe can
+list specific TCP ports in `validation_loopback_ports` for localhost binding and
+connections during host validation. The list defaults to empty. The port from
+`QWEN_BASE_URL` is always excluded. Model-selected commands have no network
+access. Flutter validation additionally gets
 metadata-only access to the installed Flutter tool's public pub-cache
 `pubspec.yaml` files, so it can recognize cached tool dependencies; source
 content in that cache is not granted. [macOS sandbox reference](https://github.com/anthropics/sandbox-runtime/blob/main/src/sandbox/macos-sandbox-utils.ts)
