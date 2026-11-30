@@ -49,10 +49,10 @@ jobs:
         run: >-
           uv run python -m compileall -q
           qwen_agent.py qwen_agent_cli.py qwen_agent_profiles.py qwen_input_limits.py
-          qwen_omlx_auth.py qwen_patch_cli.py qwen_worker_server.py
+          qwen_omlx_auth.py qwen_path_policy.py qwen_patch_cli.py qwen_worker_server.py
           test_qwen_agent.py test_qwen_agent_profile_cli.py
           test_qwen_agent_profile_mcp_small.py test_qwen_agent_profiles.py
-          test_qwen_omlx_auth.py test_qwen_patch_cli.py test_qwen_worker_server.py
+          test_qwen_omlx_auth.py test_qwen_patch_cli.py test_qwen_worker_server.py test_qwen_mcp_stdio.py
 
       - name: Audit locked dependencies
         run: uv run pip-audit
@@ -98,3 +98,11 @@ jobs:
 
       - name: Run macOS sandbox integration tests
         run: uv run python -m unittest test_qwen_agent.MacOSCommandSandboxIntegrationTests
+
+      - name: Verify profile and sandbox test import orders
+        run: |
+          uv run python -m unittest -q test_qwen_agent_profiles test_qwen_agent.MacOSCommandSandboxIntegrationTests
+          uv run python -m unittest -q test_qwen_agent.MacOSCommandSandboxIntegrationTests test_qwen_agent_profiles
+
+      - name: Run host validation over MCP stdio
+        run: uv run python -m unittest -v test_qwen_mcp_stdio

@@ -191,6 +191,7 @@ class AgentMcpToolTests(unittest.IsolatedAsyncioTestCase):
                     read_only=["tests"],
                     allowed_commands=["python -m unittest -q"],
                     validation_commands=["python -m unittest -q"],
+                    post_edit_commands=["git diff"],
                     validation_read_paths=["test", "src"],
                     validation_output_paths=[".dart_tool", "build"],
                     resume=True,
@@ -208,6 +209,7 @@ class AgentMcpToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             request["validation_commands"], ["python -m unittest -q"]
         )
+        self.assertEqual(request["post_edit_commands"], ["git diff"])
         self.assertEqual(request["validation_read_paths"], ["test", "src"])
         self.assertEqual(
             request["validation_output_paths"], [".dart_tool", "build"]

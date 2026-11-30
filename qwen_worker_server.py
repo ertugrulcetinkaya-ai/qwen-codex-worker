@@ -1435,22 +1435,27 @@ async def qwen_agent(
     read_only: list[str] | None = None,
     allowed_commands: list[str] | None = None,
     validation_commands: list[str] | None = None,
+    post_edit_commands: list[str] | None = None,
     validation_read_paths: list[str] | None = None,
     validation_output_paths: list[str] | None = None,
     validation_failure: str | None = None,
     max_actions: int = 30,
     profile: str = "non-thinking",
     resume: bool = False,
+    job_timeout_seconds: float = 900,
 ) -> dict[str, Any]:
     """Edit explicit files in a disposable temporary sandbox and run host validation.
 
     The model edits files through validated JSON actions. It does not generate a diff.
     Writable and read-only scopes are relative to the sandbox. Required validation commands
-    must also appear exactly in allowed_commands. When validation_read_paths is supplied,
+    are host-only unless separately included in allowed_commands. When validation_read_paths is supplied,
     validation commands can read only those paths; otherwise they use the model's declared
     readable scopes. They write only to explicitly declared validation_output_paths.
     Neither path list expands the model's file scopes.
+    post_edit_commands overrides the per-edit checks; [] disables them and None
+    retains the legacy behavior of running validation_commands after every edit.
     Set resume=True to revalidate existing partial work first and continue only if it fails.
+    job_timeout_seconds bounds the whole invocation (maximum 3600 seconds).
     """
     from qwen_agent_profiles import normalize_profile, run_qwen_agent_profile
 
@@ -1465,14 +1470,24 @@ async def qwen_agent(
         read_only=read_only,
         allowed_commands=allowed_commands,
         validation_commands=validation_commands,
+        post_edit_commands=post_edit_commands,
         validation_read_paths=validation_read_paths,
         validation_output_paths=validation_output_paths,
         validation_failure=validation_failure,
         max_actions=max_actions,
         resume=resume,
+        job_timeout_seconds=job_timeout_seconds,
     )
     return result
 
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+async def qwen_agent_status(sandbox: str) -> dict[str, Any]:
+    """Read the latest in-process job status for a temporary sandbox."""
+    from qwen_agent import get_job_status
+
+    status = get_job_status(_validate_agent_sandbox(sandbox))
+    return status if status is not None else {"status": "unknown"}
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")
