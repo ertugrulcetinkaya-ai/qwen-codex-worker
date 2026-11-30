@@ -108,6 +108,24 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("+created = True", patch)
         self.assertEqual(result["baseline_id"], prepared["baseline_id"])
 
+    async def test_snapshot_rejects_sensitive_components_and_keeps_normal_names(self):
+        protected = (".env.fixture", "ID_RSA.pub", "Id_Ed25519Local", "cert.PEM", "sign.KEY", "cert.P12", "cert.PFX", "cert.JKS", "sign.KEYSTORE", "KEY.PROPERTIES", ".NETRC", ".NPMRC", ".PYPIRC", ".SSH/config", ".AWS/config", ".GNUPG/config")
+        for path in protected:
+            with self.subTest(path=path):
+                candidate = self.target / "src" / path
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+                with self.assertRaisesRegex(handoff.HandoffError, "sensitive"):
+                    self.prepare()
+                candidate.unlink()
+                if candidate.parent != self.target / "src":
+                    candidate.parent.rmdir()
+        for name in ("keyboard.dart", "monkey.py"):
+            (self.target / "src" / name).write_text("ok")
+        job = handoff._job(self.prepare()["handoff_id"])
+        self.assertTrue((job / "base/src/keyboard.dart").is_file())
+        self.assertTrue((job / "base/src/monkey.py").is_file())
+
     async def test_invalid_validation_empty_scope_and_symlink_are_rejected(self):
         with self.assertRaisesRegex(handoff.HandoffError, "validation command"):
             handoff.prepare(str(self.target), "fix", ["src"], [], ["src"], [], [], [])

@@ -41,11 +41,15 @@ class PatchSensitiveSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_sensitive_paths_rejected_before_reads_or_model_request(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".env.fixture").write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+            protected = (".env.fixture", "ID_RSA.pub", "Id_Ed25519Local", "cert.PEM", "sign.KEY", "cert.P12", "cert.PFX", "cert.JKS", "sign.KEYSTORE", "KEY.PROPERTIES", ".NETRC", ".NPMRC", ".PYPIRC", ".SSH/config", ".AWS/config", ".GNUPG/config")
+            for path in protected:
+                candidate = root / path
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
             (root / "alias.txt").symlink_to(".env.fixture")
             (root / "normal.py").write_text("value = 1\n", encoding="utf-8")
             (root / "secrets").mkdir()
-            for path in (".env.fixture", "alias.txt", "secrets/../normal.py"):
+            for path in (*protected, "alias.txt", "secrets/../normal.py"):
                 with self.subTest(path=path):
                     stderr = io.StringIO()
                     with mock.patch("qwen_worker_server.read_bounded_file") as read, \
@@ -62,13 +66,13 @@ class PatchSensitiveSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_normal_source_reaches_patch_model(self):
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, "normal.py").write_text("value = 1\n", encoding="utf-8")
-            diff = "--- a/normal.py\n+++ b/normal.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+            Path(directory, "keyboard.dart").write_text("value = 1\n", encoding="utf-8")
+            diff = "--- a/keyboard.dart\n+++ b/keyboard.dart\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
             with mock.patch("qwen_worker_server._configured_base_url", return_value="http://localhost"), \
                  mock.patch("qwen_worker_server._preflight", new=mock.AsyncMock()), \
                  mock.patch("qwen_worker_server._generate_stream", new=mock.AsyncMock(return_value=(diff, 1))) as generate, \
                  mock.patch("qwen_worker_server._omlx_api_headers", return_value={}):
-                result = await qwen_patch("task", directory, ["normal.py"])
+                result = await qwen_patch("task", directory, ["keyboard.dart"])
             self.assertEqual(result, diff)
             self.assertIn("value = 1", generate.await_args.args[3])
 

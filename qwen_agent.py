@@ -57,7 +57,7 @@ from qwen_input_limits import (
     validate_text,
 )
 from qwen_omlx_auth import api_headers as _omlx_api_headers
-from qwen_path_policy import FORBIDDEN_BASENAMES
+from qwen_path_policy import forbidden_path_component_regex
 from qwen_path_policy import is_forbidden_path as _is_forbidden_path
 from qwen_task_budget import (
     MAX_VALIDATION_REPAIR_ROUNDS,
@@ -3215,24 +3215,8 @@ def _sbpl_hash_string(value: str) -> str:
     return f"#{encoded}"
 
 
-def _forbidden_command_path_components() -> str:
-    def insensitive(value: str) -> str:
-        parts: list[str] = []
-        for character in value:
-            if character.isascii() and character.isalpha():
-                parts.append(f"[{character.lower()}{character.upper()}]")
-            else:
-                parts.append(re.escape(character))
-        return "".join(parts)
-
-    return "|".join(
-        [r"\.[eE][nN][vV][^/]*"]
-        + [insensitive(name) for name in sorted(FORBIDDEN_BASENAMES)]
-    )
-
-
 def _forbidden_command_path_suffix() -> str:
-    return f"([^/]+/)*({_forbidden_command_path_components()})(/.*)?$"
+    return f"([^/]+/)*({forbidden_path_component_regex()})(/.*)?$"
 
 
 def _forbidden_command_path_regex(sandbox_root: Path) -> str:

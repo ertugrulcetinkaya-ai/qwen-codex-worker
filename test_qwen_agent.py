@@ -4524,10 +4524,14 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_sensitive_scopes_rejected_before_model_request(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".env.fixture").write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+            protected = (".env.fixture", "ID_RSA.pub", "Id_Ed25519Local", "cert.PEM", "sign.KEY", "cert.P12", "cert.PFX", "cert.JKS", "sign.KEYSTORE", "KEY.PROPERTIES", ".NETRC", ".NPMRC", ".PYPIRC", ".SSH/config", ".AWS/config", ".GNUPG/config")
+            for path in protected:
+                candidate = root / path
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
             (root / "alias.txt").symlink_to(".env.fixture")
             (root / "normal.py").write_text("value = 1\n", encoding="utf-8")
-            for path in (".env.fixture", "alias.txt"):
+            for path in (*protected, "alias.txt"):
                 for field in ("allow", "read_only"):
                     with self.subTest(path=path, field=field):
                         stderr = io.StringIO()
@@ -4547,9 +4551,9 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_normal_scope_reaches_model(self):
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, "normal.py").write_text("value = 1\n", encoding="utf-8")
+            Path(directory, "monkey.py").write_text("value = 1\n", encoding="utf-8")
             responses = [
-                AgentGeneration('{"action":"read","path":"normal.py"}', 1, 0, 1),
+                AgentGeneration('{"action":"read","path":"monkey.py"}', 1, 0, 1),
                 AgentGeneration('{"action":"done","summary":"done"}', 1, 0, 1),
             ]
             messages_seen = []
@@ -4560,7 +4564,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
             with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
                  mock.patch("qwen_agent._generate_agent_turn", new=generate_turn):
-                result = await run_qwen_agent("task", directory, ["normal.py"])
+                result = await run_qwen_agent("task", directory, ["monkey.py"])
             self.assertEqual(result.status, "done")
             self.assertEqual(len(messages_seen), 2)
             self.assertIn("value = 1", str(messages_seen[-1]))
