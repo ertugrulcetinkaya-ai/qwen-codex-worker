@@ -1,13 +1,9 @@
-import importlib.util
+import importlib
 import unittest
-from pathlib import Path
 
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / (name + '.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module(f"benchmarks.{name}")
 
 
 class MeasurementTests(unittest.TestCase):
@@ -15,13 +11,30 @@ class MeasurementTests(unittest.TestCase):
         summarize = load('summarize').summarize
         base = {'client': 'x', 'arm': 'qwen', 'task_class': 'c', 'total_seconds_including_independent_target_test': 3}
         u = {'input': 10, 'output': 2, 'cached_input': 4, 'cache_creation': 1}
-        rows = [dict(base, accepted=False, upper_usage=u), dict(base, accepted=True, upper_usage=u)]
+        rows = [dict(base, accepted=False, upper_usage=u), dict(base, accepted=True, upper_usage=u, worker_usage=[{"model_calls": 1}])]
         result = summarize(rows)[0]
         self.assertEqual(result['upper_tokens_per_accepted'], 24)
         self.assertEqual(result['cached_input_tokens'], 8)
         self.assertEqual(result['acceptance_rate'], .5)
         self.assertIsNone(summarize([dict(base, accepted=False, upper_usage=u)])[0]['upper_tokens_per_accepted'])
-        self.assertIsNone(summarize([dict(base, accepted=True, upper_usage=None)])[0]['upper_tokens_per_accepted'])
+        self.assertIsNone(summarize([dict(base, accepted=True, upper_usage=None, worker_usage=[{"model_calls": 1}])])[0]['upper_tokens_per_accepted'])
+
+    def test_takeover_is_a_target_pass_without_qwen_credit(self):
+        module = load('summarize')
+        record = {
+            'client': 'fixture',
+            'arm': 'qwen',
+            'task_class': 'fixture',
+            'accepted': True,
+            'worker_usage': [{'model_calls': 0}],
+            'total_seconds_including_independent_target_test': 1,
+        }
+        self.assertEqual(module.outcome(record), {'takeover': True, 'qwen_accepted': 0})
+        result = module.summarize([record])[0]
+        self.assertEqual(result['target_accepted'], 1)
+        self.assertEqual(result['accepted'], 0)
+        self.assertEqual(result['takeovers'], 1)
+        self.assertIsNone(result['upper_tokens_per_accepted'])
 
     def test_worker_usage_is_linked_and_preserves_unknown(self):
         import json

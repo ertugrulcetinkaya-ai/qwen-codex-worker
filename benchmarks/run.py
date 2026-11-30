@@ -10,6 +10,11 @@ import tempfile
 import time
 from pathlib import Path
 
+if __package__:
+    from .summarize import outcome
+else:
+    from summarize import outcome
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 MANIFEST = json.loads((HERE / 'manifest.json').read_text())
@@ -174,6 +179,7 @@ def main():
                                              sha(source / p) != sha(target / p))]
         if not result['acceptance_test_unchanged'] or result['unexpected_lib_changes']:
             result['accepted'] = False
+        result.update(outcome(result))
         (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result), flush=True)
 
