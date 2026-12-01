@@ -1847,6 +1847,48 @@ for name, path, write in [
         with self.assertRaises(socket.timeout):
             listener.accept()
 
+    def test_ephemeral_loopback_is_host_only_and_denied_ports_override_allow(self):
+        listeners = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2)]
+        for listener in listeners:
+            self.addCleanup(listener.close)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+        model_port, extra_port = (listener.getsockname()[1] for listener in listeners)
+        code = f"""import errno, socket
+def denied(fn):
+    try:
+        fn()
+    except OSError as error:
+        assert error.errno in (errno.EPERM, errno.EACCES), repr(error)
+    else:
+        raise AssertionError('sandbox allowed prohibited network access')
+
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    with socket.create_connection(server.getsockname(), timeout=1):
+        server.accept()[0].close()
+for port in ({model_port}, {extra_port}):
+    denied(lambda: socket.create_connection(('127.0.0.1', port), timeout=1))
+    with socket.socket() as blocked_server:
+        denied(lambda: blocked_server.bind(('127.0.0.1', port)))
+denied(lambda: socket.create_connection(('203.0.113.1', 443), timeout=1))
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    denied(lambda: udp.sendto(b'fixture', ('127.0.0.1', 12345)))
+print('ephemeral allowed and forbidden sockets denied')
+"""
+        command = self._python_command(code)
+        with mock.patch.dict(os.environ, {"QWEN_BASE_URL": f"http://127.0.0.1:{model_port}/v1"}):
+            agent = SandboxAgent(
+                self.root, ["input.txt"], allowed_commands=[command],
+                _validation_loopback=True, _validation_loopback_deny_ports=(extra_port,),
+            )
+            model = agent.execute({"action": "run", "command": command})
+            host = agent.run_validation_command(qwen_agent._parse_command(command))
+        self.assertFalse(model["ok"], model)
+        self.assertTrue(host["ok"], host)
+        self.assertIn("ephemeral allowed and forbidden sockets denied", host["stdout"])
+
     def test_command_output_is_bounded(self):
         result, _agent = self._run_python(
             "import sys; print('o'*100000); print('e'*100000, file=sys.stderr)"

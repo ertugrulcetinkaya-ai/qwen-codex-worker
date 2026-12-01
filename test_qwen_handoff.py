@@ -126,6 +126,28 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((job / "base/src/keyboard.dart").is_file())
         self.assertTrue((job / "base/src/monkey.py").is_file())
 
+    async def test_loopback_options_persist_and_legacy_manifest_stays_closed(self):
+        arguments = (str(self.target), "fix", ["src"], ["tests"], ["src", "tests"],
+                     ["git status"], ["src", "tests"], [])
+        with mock.patch.dict("os.environ", {"QWEN_BASE_URL": "http://127.0.0.1:8000/v1"}):
+            with self.assertRaisesRegex(handoff.HandoffError, "QWEN_BASE_URL port"):
+                handoff.prepare(*arguments, validation_loopback=True,
+                                validation_loopback_ports=[8000])
+            prepared = handoff.prepare(*arguments, validation_loopback=True,
+                                       validation_loopback_deny_ports=[9000])
+        job_id = prepared["handoff_id"]
+        manifest = handoff._job(job_id) / "manifest.json"
+        with mock.patch.object(handoff, "run_qwen_agent_profile", new_callable=mock.AsyncMock) as agent:
+            agent.return_value = {"status": "failed", "validated": False}
+            await handoff.run(job_id)
+            self.assertTrue(agent.await_args.kwargs["_validation_loopback"])
+            self.assertEqual(agent.await_args.kwargs["_validation_loopback_deny_ports"], (9000,))
+            legacy = json.loads(manifest.read_text())
+            del legacy["validation_loopback_deny_ports"]
+            manifest.write_text(json.dumps(legacy))
+            await handoff.run(job_id, resume=True)
+            self.assertFalse(agent.await_args.kwargs["_validation_loopback"])
+
     async def test_invalid_validation_empty_scope_and_symlink_are_rejected(self):
         with self.assertRaisesRegex(handoff.HandoffError, "validation command"):
             handoff.prepare(str(self.target), "fix", ["src"], [], ["src"], [], [], [])

@@ -8,7 +8,10 @@ destructive actions, production settings, and broad design work directly.
 
 1. Call `qwen_handoff_prepare` with the target, paths to snapshot, writable and
    read-only scopes, and trusted host validation commands. Declare only the
-   specific local TCP ports validation requires.
+   specific local TCP ports validation requires. For a trusted validator that
+   binds ephemeral ports, use `validation_loopback=true` and list other local
+   service ports in `validation_loopback_deny_ports`. The worker blocks the
+   model endpoint port automatically.
 2. Call `qwen_handoff_run`. Require a ready handoff whose host validation reports
    `status="validated"`; the model's `done` response alone is insufficient.
 3. Read every header and hunk in the returned patch. Verify the scope,

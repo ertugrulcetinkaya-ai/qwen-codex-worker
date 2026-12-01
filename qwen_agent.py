@@ -1234,6 +1234,8 @@ class CommandAccessPolicy:
     scratch_path: Path
     validation: bool
     loopback_ports: tuple[int, ...] = ()
+    loopback: bool = False
+    loopback_deny_ports: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1416,12 +1418,19 @@ class SandboxAgent:
         validation_read_paths: Iterable[str] = (),
         validation_output_paths: Iterable[str] = (),
         _validation_loopback_ports: tuple[int, ...] = (),
+        _validation_loopback: bool = False,
+        _validation_loopback_deny_ports: tuple[int, ...] = (),
     ) -> None:
         root = Path(sandbox).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise AgentError("sandbox must resolve to a directory")
         self.root = root
-        self._validation_loopback_ports = validation_tcp_ports(_validation_loopback_ports)
+        validation_tcp_policy(
+            _validation_loopback, _validation_loopback_ports, _validation_loopback_deny_ports
+        )
+        self._validation_loopback_ports = tuple(_validation_loopback_ports)
+        self._validation_loopback_deny_ports = tuple(_validation_loopback_deny_ports)
+        self._validation_loopback = _validation_loopback
         self.writable_scopes = tuple(
             _declared_scope(root, value) for value in allow
         )
@@ -2139,6 +2148,8 @@ class SandboxAgent:
             scratch_path=scratch_path,
             validation=validation,
             loopback_ports=self._validation_loopback_ports if validation else (),
+            loopback=validation and self._validation_loopback,
+            loopback_deny_ports=self._validation_loopback_deny_ports if validation else (),
         )
 
     @staticmethod
@@ -3203,18 +3214,31 @@ def _resolve_command_executable(argv0: str, sandbox_root: Path) -> Path:
     return resolved
 
 
-def validation_tcp_ports(ports: list[int] | tuple[int, ...]) -> tuple[int, ...]:
-    """Validate an explicit host recipe without granting access to the model endpoint."""
+def _tcp_ports(ports: list[int] | tuple[int, ...], field: str) -> tuple[int, ...]:
     if not isinstance(ports, (list, tuple)) or len(ports) > 64 or any(
         type(port) is not int or not 1 <= port <= 65535 for port in ports
     ):
-        raise AgentError("validation_loopback_ports must contain up to 64 valid TCP ports")
-    if ports:
-        endpoint = urlsplit(_configured_base_url())
-        endpoint_port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
-        if endpoint_port in ports:
-            raise AgentError("validation_loopback_ports cannot include the QWEN_BASE_URL port")
+        raise AgentError(f"{field} must contain up to 64 valid TCP ports")
     return tuple(dict.fromkeys(ports))
+
+
+def validation_tcp_policy(
+    loopback: bool,
+    ports: list[int] | tuple[int, ...],
+    deny_ports: list[int] | tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Resolve a host recipe against the current model endpoint."""
+    if not isinstance(loopback, bool):
+        raise AgentError("validation_loopback must be a boolean")
+    selected = _tcp_ports(ports, "validation_loopback_ports")
+    denied = _tcp_ports(deny_ports, "validation_loopback_deny_ports")
+    if not loopback and not selected:
+        return selected, denied
+    endpoint = urlsplit(_configured_base_url())
+    endpoint_port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+    if endpoint_port in selected:
+        raise AgentError("validation_loopback_ports cannot include the QWEN_BASE_URL port")
+    return selected, tuple(dict.fromkeys((*denied, endpoint_port)))
 
 
 def _sbpl_parameter(name: str) -> str:
@@ -3470,12 +3494,18 @@ def _macos_sandbox_profile(
         f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('SCRATCH')}))",
     ]
     if access_policy.validation:
-        for port in validation_tcp_ports(access_policy.loopback_ports):
-            rules.extend([
-                f'(allow network-bind (local tcp "localhost:{port}"))',
-                f'(allow network-inbound (local tcp "localhost:{port}"))',
-                f'(allow network-outbound (remote tcp "localhost:{port}"))',
-            ])
+        ports, denied = validation_tcp_policy(
+            access_policy.loopback, access_policy.loopback_ports,
+            access_policy.loopback_deny_ports,
+        )
+        allowed = ("*",) if access_policy.loopback else ports
+        for action, targets in (("allow", allowed), ("deny", denied)):
+            for port in targets:
+                rules.extend([
+                    f'({action} network-bind (local tcp "localhost:{port}"))',
+                    f'({action} network-inbound (local tcp "localhost:{port}"))',
+                    f'({action} network-outbound (remote tcp "localhost:{port}"))',
+                ])
     for access, scopes in (
         ("READABLE", access_policy.readable_paths),
         ("WRITABLE", access_policy.writable_paths),
@@ -4638,6 +4668,8 @@ async def run_qwen_agent(
     profile: str = "non-thinking",
     _on_validated: Callable[[], Any] | None = None,
     _validation_loopback_ports: tuple[int, ...] = (),
+    _validation_loopback: bool = False,
+    _validation_loopback_deny_ports: tuple[int, ...] = (),
 ) -> AgentResult:
     from qwen_agent_profiles import normalize_profile
 
@@ -4692,7 +4724,10 @@ async def run_qwen_agent(
                         validation_output_paths=validation_output_paths,
                         validation_failure=validation_failure,
                         max_actions=max_actions, resume=resume, profile=profile,
-                        _validation_loopback_ports=_validation_loopback_ports, task_id=task_id,
+                        _validation_loopback_ports=_validation_loopback_ports,
+                        _validation_loopback=_validation_loopback,
+                        _validation_loopback_deny_ports=_validation_loopback_deny_ports,
+                        task_id=task_id,
                     )
                     if result.validated and result.status == "validated" and _on_validated is not None:
                         await _run_blocking(_on_validated)
@@ -4749,6 +4784,8 @@ async def _run_qwen_agent_impl(
     resume: bool = False,
     profile: str = "non-thinking",
     _validation_loopback_ports: tuple[int, ...] = (),
+    _validation_loopback: bool = False,
+    _validation_loopback_deny_ports: tuple[int, ...] = (),
     task_id: str | None = None,
 ) -> AgentResult:
     job = _job_control.get()
@@ -4897,6 +4934,8 @@ async def _run_qwen_agent_impl(
             validation_read_paths=validation_read_values,
             validation_output_paths=validation_output_values,
             _validation_loopback_ports=_validation_loopback_ports,
+            _validation_loopback=_validation_loopback,
+            _validation_loopback_deny_ports=_validation_loopback_deny_ports,
         )
         if job is not None:
             job.agent = agent
