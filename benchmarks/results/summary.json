@@ -1,0 +1,54 @@
+[
+  {
+    "client": "claude",
+    "arm": "direct",
+    "task_class": "single-file behavior fix",
+    "attempts": 2,
+    "accepted": 1,
+    "acceptance_rate": 0.5,
+    "wall_seconds": 20.073,
+    "upper_total_tokens": 98178,
+    "cached_input_tokens": 84508,
+    "upper_tokens_per_accepted": 98178.0,
+    "usage_complete": true
+  },
+  {
+    "client": "claude",
+    "arm": "qwen",
+    "task_class": "single-file behavior fix",
+    "attempts": 2,
+    "accepted": 1,
+    "acceptance_rate": 0.5,
+    "wall_seconds": 51.617,
+    "upper_total_tokens": 142097,
+    "cached_input_tokens": 127144,
+    "upper_tokens_per_accepted": 142097.0,
+    "usage_complete": true
+  },
+  {
+    "client": "codex",
+    "arm": "direct",
+    "task_class": "single-file behavior fix",
+    "attempts": 1,
+    "accepted": 1,
+    "acceptance_rate": 1.0,
+    "wall_seconds": 32.499,
+    "upper_total_tokens": 152764,
+    "cached_input_tokens": 137984,
+    "upper_tokens_per_accepted": 152764.0,
+    "usage_complete": true
+  },
+  {
+    "client": "codex",
+    "arm": "qwen",
+    "task_class": "single-file behavior fix",
+    "attempts": 1,
+    "accepted": 1,
+    "acceptance_rate": 1.0,
+    "wall_seconds": 43.029,
+    "upper_total_tokens": 180326,
+    "cached_input_tokens": 164864,
+    "upper_tokens_per_accepted": 180326.0,
+    "usage_complete": true
+  }
+]

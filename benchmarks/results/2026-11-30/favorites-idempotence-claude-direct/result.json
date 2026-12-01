@@ -1,0 +1,26 @@
+{
+  "trial_id": "2026-11-30/favorites-idempotence-claude-direct",
+  "client": "claude",
+  "arm": "direct",
+  "task_class": "single-file behavior fix",
+  "model_requested": "claude-sonnet-5-5",
+  "client_exit": 1,
+  "client_seconds": 0.705,
+  "total_seconds_including_independent_target_test": 2.042,
+  "baseline_exit": 1,
+  "accepted": false,
+  "target_test_exit": 1,
+  "upper_usage": {
+    "input": 0,
+    "output": 0,
+    "cached_input": 0,
+    "cache_creation": 0
+  },
+  "worker_usage": [],
+  "target": "/var/folders/7m/_5y69f0n7bz7d7xf5ng3lp3c0000gn/T/qwen-benchmark-u9rged3g/project",
+  "note": "worker usage is linked from the structured MCP response; empty means no worker result observed",
+  "acceptance_test_unchanged": true,
+  "startup_error_before_model": true,
+  "usage_evidence": "CLI argument parsing rejected the prompt before a model session",
+  "unexpected_lib_changes": []
+}

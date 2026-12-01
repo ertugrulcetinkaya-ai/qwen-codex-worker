@@ -1,0 +1,21 @@
+--- a/lib/models/favorites.dart
++++ b/lib/models/favorites.dart
+@@ -11,12 +11,17 @@
+   List<int> get items => _favoriteItems;
+ 
+   void add(int itemNo) {
++    if (_favoriteItems.contains(itemNo)) {
++      return;
++    }
+     _favoriteItems.add(itemNo);
+     notifyListeners();
+   }
+ 
+   void remove(int itemNo) {
+-    _favoriteItems.remove(itemNo);
++    if (!_favoriteItems.remove(itemNo)) {
++      return;
++    }
+     notifyListeners();
+   }
+ }

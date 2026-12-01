@@ -1,0 +1,25 @@
+{
+  "trial_id": "2026-11-30/favorites-idempotence-codex-direct",
+  "client": "codex",
+  "arm": "direct",
+  "task_class": "single-file behavior fix",
+  "model_requested": "gpt-6.1-terra",
+  "client_exit": 0,
+  "client_seconds": 31.229,
+  "total_seconds_including_independent_target_test": 32.499,
+  "baseline_exit": 1,
+  "accepted": true,
+  "target_test_exit": 0,
+  "upper_usage": {
+    "input": 152048,
+    "output": 716,
+    "cached_input": 137984,
+    "cache_creation": 0
+  },
+  "worker_usage": [],
+  "target": "/var/folders/7m/_5y69f0n7bz7d7xf5ng3lp3c0000gn/T/qwen-benchmark-n49v5r3m/project",
+  "note": "worker usage is linked from the structured MCP response; empty means no worker result observed",
+  "acceptance_test_unchanged": true,
+  "startup_error_before_model": false,
+  "unexpected_lib_changes": []
+}

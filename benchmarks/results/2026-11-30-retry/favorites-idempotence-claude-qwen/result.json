@@ -1,0 +1,35 @@
+{
+  "trial_id": "2026-11-30-retry/favorites-idempotence-claude-qwen",
+  "client": "claude",
+  "arm": "qwen",
+  "task_class": "single-file behavior fix",
+  "model_requested": "claude-sonnet-5-5",
+  "client_exit": 0,
+  "client_seconds": 47.234,
+  "total_seconds_including_independent_target_test": 48.555,
+  "baseline_exit": 1,
+  "accepted": true,
+  "target_test_exit": 0,
+  "upper_usage": {
+    "input": 139907,
+    "output": 2190,
+    "cached_input": 127144,
+    "cache_creation": 12747
+  },
+  "worker_usage": [
+    {
+      "handoff_id": "cd043cbeb7554bf0a09a3d5d813e9144",
+      "task_id": "c08fc7784c50",
+      "model": "Qwen3.8-27B-oQ8e-mtp",
+      "prompt_tokens": 11801,
+      "completion_tokens": 245,
+      "model_calls": 5,
+      "validated": true
+    }
+  ],
+  "target": "/var/folders/7m/_5y69f0n7bz7d7xf5ng3lp3c0000gn/T/qwen-benchmark-v6q9ct27/project",
+  "note": "worker usage is linked from the structured MCP response; empty means no worker result observed",
+  "acceptance_test_unchanged": true,
+  "startup_error_before_model": false,
+  "unexpected_lib_changes": []
+}
