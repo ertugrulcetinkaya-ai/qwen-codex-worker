@@ -9,17 +9,29 @@ dependencies = [
     "mcp[cli]>=1.0,<2",
 ]
 
+[project.scripts]
+qwen-orchestrate = "qwen_orchestrate.cli:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = [
+    "qwen_agent", "qwen_agent_profiles", "qwen_handoff", "qwen_input_limits",
+    "qwen_omlx_auth", "qwen_path_policy", "qwen_task_budget", "qwen_worker_server",
+]
+
+[tool.setuptools.packages.find]
+include = ["qwen_orchestrate*"]
+
 [dependency-groups]
 dev = [
     "mypy>=1.13,<2",
     "pip-audit>=2.7,<3",
     "ruff>=0.8,<1",
+    "pytest>=8,<10",
 ]
-
-[tool.uv]
-# This is a script-style worker; pyproject.toml supplies metadata and
-# dependencies without turning the repository into an installable package.
-package = false
 
 [tool.ruff]
 target-version = "py311"

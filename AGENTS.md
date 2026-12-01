@@ -1,7 +1,7 @@
 # Local Qwen handoffs
 
-Use a managed handoff for a bounded implementation task when the target paths
-and an independent acceptance test are known. Send only the task and necessary
+Use a managed handoff only when the user explicitly requests Qwen and the
+target paths and independent acceptance test are known. Send only the task and necessary
 source scopes. Keep credentials, private keys, `.env*` files, and unrelated
 personal data outside all scopes. Handle security, sandbox or permission changes,
 destructive actions, production settings, and broad design work directly.

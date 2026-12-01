@@ -314,7 +314,8 @@ def _patch(job: Path, manifest: dict[str, Any]) -> tuple[list[str], bytes, dict[
 
 
 async def run(job_id: str, *, resume: bool = False, profile: str = "non-thinking",
-              job_timeout_seconds: float = 900) -> dict[str, Any]:
+              job_timeout_seconds: float = 900,
+              max_actions: int | None = None) -> dict[str, Any]:
     job = _job(job_id)
     fd = _lock(job)
     try:
@@ -339,6 +340,7 @@ async def run(job_id: str, *, resume: bool = False, profile: str = "non-thinking
                 validation_output_paths=manifest["validation_output_paths"],
                 post_edit_commands=[], resume=resume, job_timeout_seconds=job_timeout_seconds,
                 _on_validated=capture_validated_patch,
+                **({"max_actions": max_actions} if max_actions is not None else {}),
                 _validation_loopback_ports=tuple(manifest.get("validation_loopback_ports", ())),
                 _validation_loopback=(
                     manifest.get("validation_loopback", False)
