@@ -1684,18 +1684,25 @@ for name, path, write in [
             str(developer_directory), validation_toolchain_result["stdout"]
         )
 
-    def test_flutter_sdk_cache_is_available_only_to_host_validation(self):
+    def test_flutter_sdk_cache_writes_are_limited_to_host_metadata(self):
         with tempfile.TemporaryDirectory(prefix="flutter-sdk-fixture-") as sdk_dir:
             sdk_root = Path(sdk_dir) / "flutter"
             binary_directory = sdk_root / "bin"
             cache_directory = binary_directory / "cache"
             cache_directory.mkdir(parents=True)
+            for relative in ("dart-sdk/bin", "artifacts", "pkg"):
+                (cache_directory / relative).mkdir(parents=True)
             flutter = binary_directory / "flutter"
             flutter.write_text(
                 "#!/bin/sh\n"
                 'SDK_BIN=${0%/*}\n'
                 'printf "ready\\n" > "$SDK_BIN/cache/engine.stamp"\n'
-                "exit 0\n",
+                'if [ "$1" = validate ]; then\n'
+                '  exit 0\n'
+                'fi\n'
+                'if (printf blocked > "$SDK_BIN/cache/$1") 2>/dev/null; then exit 9; fi\n'
+                'exit 0\n',
+
                 encoding="utf-8",
             )
             flutter.chmod(0o755)
@@ -1724,6 +1731,13 @@ for name, path, write in [
             )
             self.assertEqual(validation_result["returncode"], 0, validation_result)
             self.assertEqual(stamp.read_text(encoding="utf-8"), "ready\n")
+            for relative in ("dart-sdk/bin/fixture", "artifacts/fixture", "pkg/fixture",
+                             "flutter_tools.snapshot", "engine.stamp.tmp.not-a-pid"):
+                with self.subTest(relative=relative):
+                    argv = qwen_agent._parse_command(shlex.join([str(flutter), relative]))
+                    denied = agent.run_validation_command(argv)
+                    self.assertEqual(denied["returncode"], 0, denied)
+                    self.assertFalse((cache_directory / relative).exists())
             self.assertEqual(
                 self.input_path.read_text(encoding="utf-8"), "inside sentinel\n"
             )

@@ -3554,10 +3554,19 @@ def _macos_sandbox_profile(
         )
     if flutter_cache_path is not None:
         parameters.append(("FLUTTER_CACHE", str(flutter_cache_path)))
+        cache = _sbpl_parameter("FLUTTER_CACHE")
+        # Warm Flutter startup updates the engine metadata by atomic rename and
+        # takes the tool's cache lock. SDK upgrades must run outside validation.
+        mutable = _sbpl_hash_string(
+            r"/(engine[.]stamp([.]tmp[.][0-9]+)?|engine[.]realm|lockfile)$"
+        )
+        files = f'(regex (string-append "^" (regex-quote {cache}) {mutable}))'
         rules.extend(
             [
-                f"(allow file-write* (subpath {_sbpl_parameter('FLUTTER_CACHE')}))",
-                f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('FLUTTER_CACHE')}))",
+                f"(allow file-read-metadata file-test-existence (path-ancestors {cache}))",
+                f"(deny file-write* (subpath {cache}))",
+                "(allow file-write-data file-write-create file-write-unlink "
+                f"(require-all {files} (vnode-type REGULAR-FILE)))",
             ]
         )
     # SBPL uses the last matching rule; keep these denials after all declared

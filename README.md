@@ -445,15 +445,13 @@ project scopes are recorded and rolled back when a command fails.
 On macOS, host validation may read and execute from the active Apple developer
 toolchain after the host resolves it and confirms it is Command Line Tools or an
 Xcode developer directory under Applications. When a host validation command
-resolves to an installed Flutter SDK, it may also write to that SDK's existing
-`bin/cache` directory so Flutter can update its stamp files. This SDK access is
-limited to host validation; model-selected commands do not receive it. If a
-Flutter command reports a denied SDK-cache write, the worker treats it as a
-failure even when Flutter exits with status zero. The
-validation process receives the resolved Apple toolchain as DEVELOPER_DIR;
-network denial, declared project read scopes, and scratch-only writes remain in
-force outside the explicitly declared generated output paths and Flutter SDK
-cache.
+resolves to an installed Flutter SDK, warm startup can write only these
+top-level regular files in its existing `bin/cache`: `engine.stamp`,
+`engine.stamp.tmp.<pid>` (for the atomic rename), `engine.realm`, and
+`lockfile`. The rest of the SDK cache is read-only, including `dart-sdk/`,
+`artifacts/`, `pkg/`, and executable snapshots. Prepare or update the SDK
+outside the validation sandbox. A denied SDK-cache write fails validation
+even if Flutter exits with status zero.
 
 Agent model context is deterministic and character-bounded: it keeps the stable
 task/scopes context, metadata-only filesystem state, and at most six recent
