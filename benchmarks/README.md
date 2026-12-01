@@ -16,3 +16,30 @@ Koşucu, önceki Flutter pilotunda hazırlanmış çevrimdışı proje kopyasın
 Çalışan yerel oMLX ve ilgili istemci oturumları önkoşuldur; koşucu sunucuyu başlatmaz, onay politikasını değiştirmez. `--only` belirli bir kolu tekrarlamaya yarar; tekrar ayrı sonuç dizinine yazılmalı ve özet bütün dizinleri almalıdır. Her sonuçta deneme kimliği, ham istemci olayları, başlangıç ve hedef testleri, hedef yaması, istemci kullanımı ve varsa MCP sonucundan alınmış worker iş kimliği/sayaçları saklanır. Kullanım yoksa `null` kalır. Claude'un önbellek oluşturma ve okuma girdileri üst model girdisine bir kez eklenir; Codex'in önbellekli girdisi zaten toplam girdinin içindedir. Worker tokenları üst model toplamına eklenmez. Özet tüm kayıtlı girişimleri toplar ve sıfır kabul veya eksik sayaçta oranı `null` bırakır.
 
 Koşucu yalnız istemci süreci tarafından bildirilen tokenları ölçer. Deneyi hazırlayan veya sonuçları sonradan inceleyen ayrı bir üst model oturumu varsa onun kullanımını sağlamadan çıkan oran **tam iş maliyeti değildir**. Kota veya abonelik verisi kullanılmaz. Bu koşunun özel sınırlamaları ve sonuçları [raporda](RESULTS.md) açıklanır.
+
+## Virdim manifestleri
+
+`virdim/*.json` içinde her görev için Git revizyonu, yazılabilir ve salt
+okunur dosyalar, kabul testi ve SHA-256 değeri, beklenen başlangıç hatası ve
+`validation_loopback` tercihi bulunur. [Görevler ve başlangıç kanıtları](virdim/README.md)
+
+`--manifest` ile hedef, belirtilen revizyondaki Git nesnelerinden oluşturulur.
+Çalışma ağacındaki izlenmeyen dosyalar, uygulama varlıkları ve özel içerik
+hedefe alınmaz. Saf Flutter testleri için gerekli bağımlılıklar çevrimdışı
+hazırlanır ve kilitli sürüm ve kaynağa göre denetlenir. Flutter SDK sürümü de
+manifestle eşleşmelidir. Worker yalnız bildirilen kaynak dosyalarını ve
+salt okunur kabul testini görebilir. Doğrulayıcı geçici projenin bağımlılıklarını
+okuyabilir.
+
+```sh
+.venv/bin/python benchmarks/run.py \
+  --manifest benchmarks/virdim/reading-day-whitespace.json \
+  --upstream-checkout /path/to/virdim-at-manifest-revision \
+  --results /path/to/new-results --baseline-only
+```
+
+`--baseline-only` yalnız başlangıçtaki beklenen ürün hatasını doğrular.
+Karşılaştırmalı koşu için bu bayrağı kaldırın. Gerektiğinde `--only` ile
+tek kol seçin ve diğer yerel servis portları için
+`--validation-loopback-deny-port PORT` bayrağını tekrarlayın. Managed
+doğrulamanın oMLX portu kısıtlaması da uygulanır.

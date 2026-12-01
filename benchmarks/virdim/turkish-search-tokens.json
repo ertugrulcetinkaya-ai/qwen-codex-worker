@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "repository": "https://github.com/ertugrulcetinkaya-ai/virdim",
+  "revision": "6d454acf56ecdf42b3622a2c1b9e2d08702541f9",
+  "flutter": "3.47.4",
+  "id": "turkish-search-tokens",
+  "class": "medium",
+  "instruction": "Türkçe çevrimdışı aramada ayrışmış Unicode harfleri NFC eşdeğerleriyle aynı anahtara eşle (özellikle I + U+0307). Türkçe çok sözcüklü sorguda her normalize token aynı belgede, sıradan ve bitişiklikten bağımsız bulunmalı. Token eşleşmesi mevcut alt dize davranışını korusun. Arapça arama, gerçek karma yazı reddi, eser filtresi, sonuç sıralaması ve orijinal metin değişmesin. Normalleştirici ve indeks birlikte güncellenir.",
+  "selection_reason": "Unicode eşdeğerliği normalleştiricinin sözleşmesi, Türkçe çok tokenlı eşleştirme indeksin işi. Katalogdan sonuç hedefine ve mevcut testlere kadar okunan dosyalar, arama sırasını ve değişmeyen görüntü metnini doğrular. Noktalama görevi çözülmeden uygulanabilir.",
+  "write_paths": [
+    "lib/core/services/search_text_normalizer.dart",
+    "lib/core/services/offline_search_index.dart"
+  ],
+  "read_paths": [
+    "lib/core/data/risale_catalog.dart",
+    "lib/core/data/work_catalog.dart",
+    "lib/core/models/reader_location_target.dart",
+    "test/core/services/offline_search_index_test.dart",
+    "pubspec.yaml"
+  ],
+  "validation_loopback": true,
+  "acceptance": {
+    "fixture": "tasks/turkish_search_tokens_test.dart",
+    "target": "test/managed_handoff_benchmark/turkish_search_tokens_test.dart",
+    "sha256": "97aa2632504906a89ed080c3eca841deaa0324d77ba3d43a85323e5cd3388b06",
+    "argv": [
+      "flutter",
+      "test",
+      "--no-pub",
+      "--reporter",
+      "expanded",
+      "test/managed_handoff_benchmark/turkish_search_tokens_test.dart"
+    ],
+    "baseline": {
+      "exit": 1,
+      "markers": [
+        "Turkish search normalizes canonically equivalent lettering [E]",
+        "Actual: 'ı̇ğne'",
+        "all Turkish query tokens match in any order within one document [E]",
+        "Actual: <0>"
+      ]
+    }
+  }
+}

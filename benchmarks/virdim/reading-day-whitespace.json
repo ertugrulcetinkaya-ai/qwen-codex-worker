@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "repository": "https://github.com/ertugrulcetinkaya-ai/virdim",
+  "revision": "6d454acf56ecdf42b3622a2c1b9e2d08702541f9",
+  "flutter": "3.47.4",
+  "id": "reading-day-whitespace",
+  "class": "small",
+  "instruction": "Saf okuma yükü sayaçlarında Unicode NEXT LINE (U+0085) boşluk gibi işlensin. Görünür karakter sayısından çıkar ve token sınırı say. Ardışık ayraçlar boş token üretmesin. Mevcut boşluk ve Unicode code point davranışı korunsun. Katalog metni ve kaynak dosyaları değiştirilmesin.",
+  "selection_reason": "İki kamuya açık saf Dart sayaç aynı boşluk sözleşmesini uyguluyor. Evrad ve Hulâsa çağıranları yalnız sayıların nasıl kullanıldığını anlamak için okunur.",
+  "write_paths": [
+    "lib/core/data/reading_day_metrics.dart"
+  ],
+  "read_paths": [
+    "lib/core/data/evrad_unicode_catalog.dart",
+    "lib/core/data/hulasa_unicode_catalog.dart"
+  ],
+  "validation_loopback": true,
+  "acceptance": {
+    "fixture": "tasks/reading_day_whitespace_test.dart",
+    "target": "test/managed_handoff_benchmark/reading_day_whitespace_test.dart",
+    "sha256": "1875fe2e462d35260f093b5cdc3ec8b5c45faae3a52c36ef5a47be44a802bb36",
+    "argv": [
+      "flutter",
+      "test",
+      "--no-pub",
+      "--reporter",
+      "expanded",
+      "test/managed_handoff_benchmark/reading_day_whitespace_test.dart"
+    ],
+    "baseline": {
+      "exit": 1,
+      "markers": [
+        "Unicode NEXT LINE counts only as a token separator [E]",
+        "Expected: <2>",
+        "Actual: <6>"
+      ]
+    }
+  }
+}

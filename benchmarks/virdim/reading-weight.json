@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "repository": "https://github.com/ertugrulcetinkaya-ai/virdim",
+  "revision": "6d454acf56ecdf42b3622a2c1b9e2d08702541f9",
+  "flutter": "3.47.4",
+  "id": "reading-weight",
+  "instruction": "Risale okuma ağırlığında tek başına duran sıfır genişlikli boşluk (U+200B) ve sağdan sola işaret (U+200F) sıfır katkı yapsın. Görünür Latin ve harekeli Arapça grafemlerin 1.0 ve 1.5 katsayılarını, katalog ön ek toplamlarını ve kaynak metni koru.",
+  "selection_reason": "Hata grafem tartımında, etkisi Risale modelindeki script etiketli paragraflardan oluşturulan katalog ağırlık indeksinde. Test sentetik paragrafta hem görünür metni hem indeks sınırını kullanır.",
+  "write_paths": [
+    "lib/core/services/risale_reading_weight.dart"
+  ],
+  "read_paths": [
+    "lib/core/data/risale_catalog.dart",
+    "lib/core/services/smart_reading_plan.dart"
+  ],
+  "validation_loopback": true,
+  "acceptance": {
+    "fixture": "tasks/reading_weight_test.dart",
+    "target": "test/managed_handoff_benchmark/reading_weight_test.dart",
+    "sha256": "83a02f9fef80cd4c9e2e5c818b8f6192c028132aa91f9b50d7015fccb1607a40",
+    "argv": [
+      "flutter",
+      "test",
+      "--no-pub",
+      "--reporter",
+      "expanded",
+      "test/managed_handoff_benchmark/reading_weight_test.dart"
+    ],
+    "baseline": {
+      "exit": 1,
+      "markers": [
+        "standalone invisible controls contribute zero to reading weight [E]",
+        "Expected: <3.5>",
+        "Actual: <7.5>"
+      ]
+    }
+  }
+}
