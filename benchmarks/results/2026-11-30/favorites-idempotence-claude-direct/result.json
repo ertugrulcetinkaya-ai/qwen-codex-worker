@@ -22,5 +22,7 @@
   "acceptance_test_unchanged": true,
   "startup_error_before_model": true,
   "usage_evidence": "CLI argument parsing rejected the prompt before a model session",
-  "unexpected_lib_changes": []
+  "unexpected_lib_changes": [],
+  "takeover": false,
+  "qwen_accepted": 0
 }

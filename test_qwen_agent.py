@@ -1684,18 +1684,25 @@ for name, path, write in [
             str(developer_directory), validation_toolchain_result["stdout"]
         )
 
-    def test_flutter_sdk_cache_is_available_only_to_host_validation(self):
+    def test_flutter_sdk_cache_writes_are_limited_to_host_metadata(self):
         with tempfile.TemporaryDirectory(prefix="flutter-sdk-fixture-") as sdk_dir:
             sdk_root = Path(sdk_dir) / "flutter"
             binary_directory = sdk_root / "bin"
             cache_directory = binary_directory / "cache"
             cache_directory.mkdir(parents=True)
+            for relative in ("dart-sdk/bin", "artifacts", "pkg"):
+                (cache_directory / relative).mkdir(parents=True)
             flutter = binary_directory / "flutter"
             flutter.write_text(
                 "#!/bin/sh\n"
                 'SDK_BIN=${0%/*}\n'
                 'printf "ready\\n" > "$SDK_BIN/cache/engine.stamp"\n'
-                "exit 0\n",
+                'if [ "$1" = validate ]; then\n'
+                '  exit 0\n'
+                'fi\n'
+                'if (printf blocked > "$SDK_BIN/cache/$1") 2>/dev/null; then exit 9; fi\n'
+                'exit 0\n',
+
                 encoding="utf-8",
             )
             flutter.chmod(0o755)
@@ -1724,6 +1731,13 @@ for name, path, write in [
             )
             self.assertEqual(validation_result["returncode"], 0, validation_result)
             self.assertEqual(stamp.read_text(encoding="utf-8"), "ready\n")
+            for relative in ("dart-sdk/bin/fixture", "artifacts/fixture", "pkg/fixture",
+                             "flutter_tools.snapshot", "engine.stamp.tmp.not-a-pid"):
+                with self.subTest(relative=relative):
+                    argv = qwen_agent._parse_command(shlex.join([str(flutter), relative]))
+                    denied = agent.run_validation_command(argv)
+                    self.assertEqual(denied["returncode"], 0, denied)
+                    self.assertFalse((cache_directory / relative).exists())
             self.assertEqual(
                 self.input_path.read_text(encoding="utf-8"), "inside sentinel\n"
             )
@@ -1793,16 +1807,27 @@ for name, path, write in [
         with self.assertRaises(socket.timeout):
             listener.accept()
 
-    def test_loopback_opt_in_is_host_only_and_external_network_stays_denied(self):
+    def test_loopback_ports_allow_host_tcp_but_deny_model_endpoint(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         port = listener.getsockname()[1]
+        model_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(model_listener.close)
+        model_listener.bind(("127.0.0.1", 0))
+        model_listener.listen(1)
+        model_port = model_listener.getsockname()[1]
+        env = {"QWEN_BASE_URL": f"http://127.0.0.1:{model_port}/v1"}
         command = self._python_command(
             "import socket\n"
             f"s=socket.create_connection(('127.0.0.1',{port}),timeout=2)\n"
             "s.close()\n"
+            "try:\n"
+            f" socket.create_connection(('127.0.0.1',{model_port}),timeout=1).close()\n"
+            " print('MODEL_ENDPOINT_ALLOWED')\n"
+            "except OSError:\n"
+            " print('MODEL_ENDPOINT_DENIED')\n"
             "try:\n"
             " socket.create_connection(('203.0.113.1',443),timeout=1)\n"
             " print('EXTERNAL_ALLOWED')\n"
@@ -1815,12 +1840,17 @@ for name, path, write in [
             "except OSError:\n"
             " print('UDP_DENIED')\n"
         )
-        agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command],
-                             _validation_loopback=True)
-        model = agent.execute({"action": "run", "command": command})
-        self.assertFalse(model["ok"], model)
-        host = agent.run_validation_command(qwen_agent._parse_command(command))
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(AgentError, "QWEN_BASE_URL port"):
+                SandboxAgent(self.root, ["input.txt"], _validation_loopback_ports=(port, model_port))
+            agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command],
+                                 _validation_loopback_ports=(port,))
+            model = agent.execute({"action": "run", "command": command})
+            self.assertFalse(model["ok"], model)
+            host = agent.run_validation_command(qwen_agent._parse_command(command))
         self.assertTrue(host["ok"], host)
+        self.assertIn("MODEL_ENDPOINT_DENIED", host["stdout"])
+        self.assertNotIn("MODEL_ENDPOINT_ALLOWED", host["stdout"])
         self.assertIn("EXTERNAL_DENIED", host["stdout"])
         self.assertNotIn("EXTERNAL_ALLOWED", host["stdout"])
         self.assertIn("UDP_DENIED", host["stdout"])
@@ -1831,6 +1861,48 @@ for name, path, write in [
         with self.assertRaises(socket.timeout):
             listener.accept()
 
+    def test_ephemeral_loopback_is_host_only_and_denied_ports_override_allow(self):
+        listeners = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2)]
+        for listener in listeners:
+            self.addCleanup(listener.close)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+        model_port, extra_port = (listener.getsockname()[1] for listener in listeners)
+        code = f"""import errno, socket
+def denied(fn):
+    try:
+        fn()
+    except OSError as error:
+        assert error.errno in (errno.EPERM, errno.EACCES), repr(error)
+    else:
+        raise AssertionError('sandbox allowed prohibited network access')
+
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    with socket.create_connection(server.getsockname(), timeout=1):
+        server.accept()[0].close()
+for port in ({model_port}, {extra_port}):
+    denied(lambda: socket.create_connection(('127.0.0.1', port), timeout=1))
+    with socket.socket() as blocked_server:
+        denied(lambda: blocked_server.bind(('127.0.0.1', port)))
+denied(lambda: socket.create_connection(('203.0.113.1', 443), timeout=1))
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    denied(lambda: udp.sendto(b'fixture', ('127.0.0.1', 12345)))
+print('ephemeral allowed and forbidden sockets denied')
+"""
+        command = self._python_command(code)
+        with mock.patch.dict(os.environ, {"QWEN_BASE_URL": f"http://127.0.0.1:{model_port}/v1"}):
+            agent = SandboxAgent(
+                self.root, ["input.txt"], allowed_commands=[command],
+                _validation_loopback=True, _validation_loopback_deny_ports=(extra_port,),
+            )
+            model = agent.execute({"action": "run", "command": command})
+            host = agent.run_validation_command(qwen_agent._parse_command(command))
+        self.assertFalse(model["ok"], model)
+        self.assertTrue(host["ok"], host)
+        self.assertIn("ephemeral allowed and forbidden sockets denied", host["stdout"])
+
     def test_command_output_is_bounded(self):
         result, _agent = self._run_python(
             "import sys; print('o'*100000); print('e'*100000, file=sys.stderr)"
@@ -1839,6 +1911,29 @@ for name, path, write in [
         self.assertTrue(result["ok"])
         self.assertLessEqual(len(result["stdout"].encode()), qwen_agent.MAX_COMMAND_OUTPUT_CHARS)
         self.assertLessEqual(len(result["stderr"].encode()), qwen_agent.MAX_COMMAND_OUTPUT_CHARS)
+
+    def test_validation_signals_only_processes_inside_its_sandbox(self):
+        with subprocess.Popen(["/bin/sleep", "60"]) as outside:
+            try:
+                code = f"""import errno, os, signal, subprocess
+
+try:
+    os.kill({outside.pid}, signal.SIGTERM)
+except PermissionError as error:
+    assert error.errno == errno.EPERM, error
+else:
+    raise AssertionError("signal to an outside process was permitted")
+
+child = subprocess.Popen(["/bin/sleep", "60"])
+os.kill(child.pid, signal.SIGTERM)
+assert child.wait(timeout=5) == -signal.SIGTERM
+"""
+                result, _agent = self._run_python(code, validation=True)
+                self.assertTrue(result["ok"], result)
+                self.assertIsNone(outside.poll())
+            finally:
+                if outside.poll() is None:
+                    outside.terminate()
 
     def test_timeout_kills_child_process_group(self):
         late_file = self.root / "late-child.txt"
@@ -4524,10 +4619,14 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_sensitive_scopes_rejected_before_model_request(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".env.fixture").write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
+            protected = (".env.fixture", "ID_RSA.pub", "Id_Ed25519Local", "cert.PEM", "sign.KEY", "cert.P12", "cert.PFX", "cert.JKS", "sign.KEYSTORE", "KEY.PROPERTIES", ".NETRC", ".NPMRC", ".PYPIRC", ".SSH/config", ".AWS/config", ".GNUPG/config")
+            for path in protected:
+                candidate = root / path
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("SYNTHETIC_PRIVATE_VALUE", encoding="utf-8")
             (root / "alias.txt").symlink_to(".env.fixture")
             (root / "normal.py").write_text("value = 1\n", encoding="utf-8")
-            for path in (".env.fixture", "alias.txt"):
+            for path in (*protected, "alias.txt"):
                 for field in ("allow", "read_only"):
                     with self.subTest(path=path, field=field):
                         stderr = io.StringIO()
@@ -4547,9 +4646,9 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_normal_scope_reaches_model(self):
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, "normal.py").write_text("value = 1\n", encoding="utf-8")
+            Path(directory, "monkey.py").write_text("value = 1\n", encoding="utf-8")
             responses = [
-                AgentGeneration('{"action":"read","path":"normal.py"}', 1, 0, 1),
+                AgentGeneration('{"action":"read","path":"monkey.py"}', 1, 0, 1),
                 AgentGeneration('{"action":"done","summary":"done"}', 1, 0, 1),
             ]
             messages_seen = []
@@ -4560,7 +4659,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
 
             with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
                  mock.patch("qwen_agent._generate_agent_turn", new=generate_turn):
-                result = await run_qwen_agent("task", directory, ["normal.py"])
+                result = await run_qwen_agent("task", directory, ["monkey.py"])
             self.assertEqual(result.status, "done")
             self.assertEqual(len(messages_seen), 2)
             self.assertIn("value = 1", str(messages_seen[-1]))
@@ -5059,6 +5158,23 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(request_caps, [qwen_agent.MAX_OUTPUT_TOKENS, 2048])
+
+    async def test_generation_507_hint_reaches_structured_agent_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "example.txt").write_text("fixture", encoding="utf-8")
+            error = qwen_agent.AgentGenerationHTTPError(
+                "AGENT_GENERATION_HTTP attempts=1 status=507: PRIVATE_EXCERPT_FIXTURE",
+                507,
+                DEFAULT_MODEL,
+            )
+            with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
+                 mock.patch("qwen_agent._generate_agent_turn", side_effect=error):
+                with self.assertRaises(qwen_agent.AgentExecutionFailure) as raised:
+                    await run_qwen_agent("fixture", directory, ["example.txt"])
+            result = raised.exception.result
+            self.assertEqual(result.status, "infrastructure_error")
+            self.assertIn("qwen4_ple_ssd_offload=true", result.failure_reason)
+            self.assertNotIn("PRIVATE_EXCERPT_FIXTURE", result.failure_reason)
 
     async def test_failed_prefill_retry_counts_are_logged(self):
         async def fail_generation(*_args, **_kwargs):

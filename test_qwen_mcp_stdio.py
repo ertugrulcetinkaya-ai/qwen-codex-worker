@@ -398,13 +398,18 @@ class McpStdioValidationTests(unittest.IsolatedAsyncioTestCase):
                                     self.assertIn("sandbox is already in use", str(competing.content))
                                     await first.send_notification(ClientNotification(CancelledNotification(
                                         params=CancelledNotificationParams(requestId=request_id, reason="test"))))
+                                    async with asyncio.timeout(5):
+                                        while True:
+                                            status = await first.call_tool("qwen_agent_status", {"sandbox": str(sandbox)})
+                                            if status.structuredContent["status"] == "cancelled":
+                                                break
+                                            await asyncio.sleep(0.05)
                                     try:
                                         await asyncio.wait_for(running, 5)
                                     except Exception:
                                         pass
                                     await assert_exited(pids)
                                     status = await first.call_tool("qwen_agent_status", {"sandbox": str(sandbox)})
-                                    self.assertEqual(status.structuredContent["status"], "cancelled")
                                     self.assertTrue(status.structuredContent["resumable"])
                                     (sandbox / "output/pids").unlink()
                                     timeout_result = await asyncio.wait_for(first.call_tool("qwen_agent", {

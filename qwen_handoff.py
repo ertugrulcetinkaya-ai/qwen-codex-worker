@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from qwen_agent import validation_tcp_policy
 from qwen_agent_profiles import run_qwen_agent_profile
 from qwen_path_policy import is_forbidden_path
 
@@ -165,13 +166,21 @@ def _write_json(path: Path, value: Any) -> None:
 def prepare(target: str, task: str, write_paths: list[str], read_only: list[str],
             snapshot_paths: list[str], validation_commands: list[str],
             validation_read_paths: list[str], validation_output_paths: list[str],
-            validation_loopback: bool = False) -> dict[str, Any]:
+            validation_loopback_ports: list[int] | None = None,
+            validation_loopback: bool = False,
+            validation_loopback_deny_ports: list[int] | None = None) -> dict[str, Any]:
     if not isinstance(task, str) or not task.strip():
         raise HandoffError("task must be non-empty")
     if not isinstance(target, str) or not target.strip():
         raise HandoffError("target must be a non-empty path")
-    if not isinstance(validation_loopback, bool):
-        raise HandoffError("validation_loopback must be a boolean")
+    try:
+        loopback_ports, _ = validation_tcp_policy(
+            validation_loopback,
+            () if validation_loopback_ports is None else validation_loopback_ports,
+            () if validation_loopback_deny_ports is None else validation_loopback_deny_ports,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HandoffError(str(exc)) from exc
     from qwen_input_limits import MAX_TASK_BYTES, MAX_TASK_CHARS, validate_text
     validate_text(task, field="task", max_bytes=MAX_TASK_BYTES, max_chars=MAX_TASK_CHARS)
     for paths in (write_paths, read_only, snapshot_paths, validation_read_paths, validation_output_paths):
@@ -229,7 +238,9 @@ def prepare(target: str, task: str, write_paths: list[str], read_only: list[str]
                     "write_paths": write, "read_only": reads, "snapshot_paths": snapshots,
                     "validation_commands": validation_commands, "validation_read_paths": validation_reads,
                     "validation_output_paths": outputs, "entries": entries, "head": head,
+                    "validation_loopback_ports": loopback_ports,
                     "validation_loopback": validation_loopback,
+                    "validation_loopback_deny_ports": validation_loopback_deny_ports or [],
                     "baseline_id": _identity(entries, head), "state": "prepared"}
         _write_json(job / "manifest.json", manifest)
         (job / "lock").touch(mode=0o600)
@@ -328,7 +339,12 @@ async def run(job_id: str, *, resume: bool = False, profile: str = "non-thinking
                 validation_output_paths=manifest["validation_output_paths"],
                 post_edit_commands=[], resume=resume, job_timeout_seconds=job_timeout_seconds,
                 _on_validated=capture_validated_patch,
-                _validation_loopback=manifest.get("validation_loopback", False),
+                _validation_loopback_ports=tuple(manifest.get("validation_loopback_ports", ())),
+                _validation_loopback=(
+                    manifest.get("validation_loopback", False)
+                    if "validation_loopback_deny_ports" in manifest else False
+                ),
+                _validation_loopback_deny_ports=tuple(manifest.get("validation_loopback_deny_ports", ())),
             )
         except BaseException:
             manifest["state"] = "interrupted"

@@ -57,7 +57,7 @@ from qwen_input_limits import (
     validate_text,
 )
 from qwen_omlx_auth import api_headers as _omlx_api_headers
-from qwen_path_policy import FORBIDDEN_BASENAMES
+from qwen_path_policy import forbidden_path_component_regex
 from qwen_path_policy import is_forbidden_path as _is_forbidden_path
 from qwen_task_budget import (
     MAX_VALIDATION_REPAIR_ROUNDS,
@@ -92,6 +92,7 @@ from qwen_worker_server import (
     _bounded_stream_text,
     _configured_base_url,
     _elapsed_ms,
+    _generation_memory_hint,
     _metadata,
     _preflight,
     _read_bounded_response_excerpt,
@@ -132,6 +133,16 @@ class JobControl:
     model_calls: int = 0
     actions: int = 0
     agent: SandboxAgent | None = None
+    deadline: asyncio.Timeout | None = None
+
+    def mark_cancelled(self) -> None:
+        self.status = "timed_out" if self.deadline is not None and self.deadline.expired() else "cancelled"
+        self.cancel.set()
+
+    def reported_status(self) -> str:
+        if self.cancel.is_set() and self.status != "timed_out":
+            return "cancelled"
+        return self.status
 
 
 _job_control: contextvars.ContextVar[JobControl | None] = contextvars.ContextVar(
@@ -147,7 +158,7 @@ def get_job_status(sandbox: str | Path) -> dict[str, Any] | None:
         job = _job_statuses.get(key)
         if job is None:
             return None
-        return {"task_id": job.task_id, "status": job.status,
+        return {"task_id": job.task_id, "status": job.reported_status(),
                 "last_stage": job.last_stage, "resumable": job.resumable}
 
 
@@ -163,7 +174,7 @@ async def _run_blocking(function: Callable[..., Any], *args: Any, **kwargs: Any)
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         if job is not None:
-            job.cancel.set()
+            job.mark_cancelled()
         with anyio.CancelScope(shield=True):
             try:
                 await asyncio.shield(worker)
@@ -1232,7 +1243,9 @@ class CommandAccessPolicy:
     writable_paths: tuple[CommandPathScope, ...]
     scratch_path: Path
     validation: bool
+    loopback_ports: tuple[int, ...] = ()
     loopback: bool = False
+    loopback_deny_ports: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1414,14 +1427,19 @@ class SandboxAgent:
         allowed_commands: Iterable[str] = (),
         validation_read_paths: Iterable[str] = (),
         validation_output_paths: Iterable[str] = (),
+        _validation_loopback_ports: tuple[int, ...] = (),
         _validation_loopback: bool = False,
+        _validation_loopback_deny_ports: tuple[int, ...] = (),
     ) -> None:
         root = Path(sandbox).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise AgentError("sandbox must resolve to a directory")
         self.root = root
-        if not isinstance(_validation_loopback, bool):
-            raise AgentError("validation loopback must be a boolean")
+        validation_tcp_policy(
+            _validation_loopback, _validation_loopback_ports, _validation_loopback_deny_ports
+        )
+        self._validation_loopback_ports = tuple(_validation_loopback_ports)
+        self._validation_loopback_deny_ports = tuple(_validation_loopback_deny_ports)
         self._validation_loopback = _validation_loopback
         self.writable_scopes = tuple(
             _declared_scope(root, value) for value in allow
@@ -2139,7 +2157,9 @@ class SandboxAgent:
             ),
             scratch_path=scratch_path,
             validation=validation,
+            loopback_ports=self._validation_loopback_ports if validation else (),
             loopback=validation and self._validation_loopback,
+            loopback_deny_ports=self._validation_loopback_deny_ports if validation else (),
         )
 
     @staticmethod
@@ -3204,6 +3224,33 @@ def _resolve_command_executable(argv0: str, sandbox_root: Path) -> Path:
     return resolved
 
 
+def _tcp_ports(ports: list[int] | tuple[int, ...], field: str) -> tuple[int, ...]:
+    if not isinstance(ports, (list, tuple)) or len(ports) > 64 or any(
+        type(port) is not int or not 1 <= port <= 65535 for port in ports
+    ):
+        raise AgentError(f"{field} must contain up to 64 valid TCP ports")
+    return tuple(dict.fromkeys(ports))
+
+
+def validation_tcp_policy(
+    loopback: bool,
+    ports: list[int] | tuple[int, ...],
+    deny_ports: list[int] | tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Resolve a host recipe against the current model endpoint."""
+    if not isinstance(loopback, bool):
+        raise AgentError("validation_loopback must be a boolean")
+    selected = _tcp_ports(ports, "validation_loopback_ports")
+    denied = _tcp_ports(deny_ports, "validation_loopback_deny_ports")
+    if not loopback and not selected:
+        return selected, denied
+    endpoint = urlsplit(_configured_base_url())
+    endpoint_port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+    if endpoint_port in selected:
+        raise AgentError("validation_loopback_ports cannot include the QWEN_BASE_URL port")
+    return selected, tuple(dict.fromkeys((*denied, endpoint_port)))
+
+
 def _sbpl_parameter(name: str) -> str:
     return f'(param "{name}")'
 
@@ -3215,24 +3262,8 @@ def _sbpl_hash_string(value: str) -> str:
     return f"#{encoded}"
 
 
-def _forbidden_command_path_components() -> str:
-    def insensitive(value: str) -> str:
-        parts: list[str] = []
-        for character in value:
-            if character.isascii() and character.isalpha():
-                parts.append(f"[{character.lower()}{character.upper()}]")
-            else:
-                parts.append(re.escape(character))
-        return "".join(parts)
-
-    return "|".join(
-        [r"\.[eE][nN][vV][^/]*"]
-        + [insensitive(name) for name in sorted(FORBIDDEN_BASENAMES)]
-    )
-
-
 def _forbidden_command_path_suffix() -> str:
-    return f"([^/]+/)*({_forbidden_command_path_components()})(/.*)?$"
+    return f"([^/]+/)*({forbidden_path_component_regex()})(/.*)?$"
 
 
 def _forbidden_command_path_regex(sandbox_root: Path) -> str:
@@ -3460,7 +3491,7 @@ def _macos_sandbox_profile(
         # system-network rules so network access remains denied by default.
         '(import "system.sb")',
         "(allow process-fork)",
-        "(allow signal)",
+        "(allow signal (target same-sandbox))",
         f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('SANDBOX_ROOT')}))",
         # Interpreters inspect their current working directory during startup;
         # grant access to the directory object itself, not its children.
@@ -3472,12 +3503,19 @@ def _macos_sandbox_profile(
         f"(allow file-write* (subpath {_sbpl_parameter('SCRATCH')}))",
         f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('SCRATCH')}))",
     ]
-    if access_policy.validation and access_policy.loopback:
-        rules.extend([
-            '(allow network-bind (local tcp "localhost:*"))',
-            '(allow network-inbound (local tcp "localhost:*"))',
-            '(allow network-outbound (remote tcp "localhost:*"))',
-        ])
+    if access_policy.validation:
+        ports, denied = validation_tcp_policy(
+            access_policy.loopback, access_policy.loopback_ports,
+            access_policy.loopback_deny_ports,
+        )
+        allowed = ("*",) if access_policy.loopback else ports
+        for action, targets in (("allow", allowed), ("deny", denied)):
+            for port in targets:
+                rules.extend([
+                    f'({action} network-bind (local tcp "localhost:{port}"))',
+                    f'({action} network-inbound (local tcp "localhost:{port}"))',
+                    f'({action} network-outbound (remote tcp "localhost:{port}"))',
+                ])
     for access, scopes in (
         ("READABLE", access_policy.readable_paths),
         ("WRITABLE", access_policy.writable_paths),
@@ -3526,10 +3564,19 @@ def _macos_sandbox_profile(
         )
     if flutter_cache_path is not None:
         parameters.append(("FLUTTER_CACHE", str(flutter_cache_path)))
+        cache = _sbpl_parameter("FLUTTER_CACHE")
+        # Warm Flutter startup updates the engine metadata by atomic rename and
+        # takes the tool's cache lock. SDK upgrades must run outside validation.
+        mutable = _sbpl_hash_string(
+            r"/(engine[.]stamp([.]tmp[.][0-9]+)?|engine[.]realm|lockfile)$"
+        )
+        files = f'(regex (string-append "^" (regex-quote {cache}) {mutable}))'
         rules.extend(
             [
-                f"(allow file-write* (subpath {_sbpl_parameter('FLUTTER_CACHE')}))",
-                f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('FLUTTER_CACHE')}))",
+                f"(allow file-read-metadata file-test-existence (path-ancestors {cache}))",
+                f"(deny file-write* (subpath {cache}))",
+                "(allow file-write-data file-write-create file-write-unlink "
+                f"(require-all {files} (vnode-type REGULAR-FILE)))",
             ]
         )
     # SBPL uses the last matching rule; keep these denials after all declared
@@ -4439,6 +4486,12 @@ async def _parse_agent_stream(
     )
 
 
+class AgentGenerationHTTPError(RuntimeError):
+    def __init__(self, message: str, status_code: int, model: str) -> None:
+        self.memory_hint = _generation_memory_hint(status_code, model)
+        super().__init__(message + self.memory_hint)
+
+
 async def _generate_agent_turn(
     client: httpx.AsyncClient,
     base_url: str,
@@ -4512,12 +4565,14 @@ async def _generate_agent_turn(
                         if should_retry:
                             prefill_memory_retries += 1
                             continue
-                        raise RuntimeError(
+                        raise AgentGenerationHTTPError(
                             f"AGENT_GENERATION_HTTP attempts="
                             f"{generation_request_attempts} "
                             f"generation_token_cap={token_cap} "
                             f"prefill_memory_retries={prefill_memory_retries} "
-                            f"status={response.status_code}: {excerpt}"
+                            f"status={response.status_code}: {excerpt}",
+                            response.status_code,
+                            model,
                         )
                     warning_header = response.headers.get("warning", "").casefold()
                     response_format_warning = bool(
@@ -4631,7 +4686,9 @@ async def run_qwen_agent(
     job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS,
     profile: str = "non-thinking",
     _on_validated: Callable[[], Any] | None = None,
+    _validation_loopback_ports: tuple[int, ...] = (),
     _validation_loopback: bool = False,
+    _validation_loopback_deny_ports: tuple[int, ...] = (),
 ) -> AgentResult:
     from qwen_agent_profiles import normalize_profile
 
@@ -4676,6 +4733,7 @@ async def run_qwen_agent(
             try:
                 remaining = job_timeout_seconds - (time.monotonic() - started)
                 deadline = asyncio.timeout(max(0, remaining))
+                job.deadline = deadline
                 async with deadline:
                     result = await _run_qwen_agent_impl(
                         task, root, allow, read_only=read_only,
@@ -4686,7 +4744,10 @@ async def run_qwen_agent(
                         validation_output_paths=validation_output_paths,
                         validation_failure=validation_failure,
                         max_actions=max_actions, resume=resume, profile=profile,
-                        _validation_loopback=_validation_loopback, task_id=task_id,
+                        _validation_loopback_ports=_validation_loopback_ports,
+                        _validation_loopback=_validation_loopback,
+                        _validation_loopback_deny_ports=_validation_loopback_deny_ports,
+                        task_id=task_id,
                     )
                     if result.validated and result.status == "validated" and _on_validated is not None:
                         await _run_blocking(_on_validated)
@@ -4715,8 +4776,7 @@ async def run_qwen_agent(
                                      resumable=job.resumable and exc.result.status != "infrastructure_error")
                 raise
             except asyncio.CancelledError:
-                job.cancel.set()
-                job.status = "cancelled"
+                job.mark_cancelled()
                 raise
             except Exception:
                 job.status = "failed"
@@ -4742,7 +4802,9 @@ async def _run_qwen_agent_impl(
     max_actions: int = MAX_AGENT_ACTIONS,
     resume: bool = False,
     profile: str = "non-thinking",
+    _validation_loopback_ports: tuple[int, ...] = (),
     _validation_loopback: bool = False,
+    _validation_loopback_deny_ports: tuple[int, ...] = (),
     task_id: str | None = None,
 ) -> AgentResult:
     job = _job_control.get()
@@ -4890,7 +4952,9 @@ async def _run_qwen_agent_impl(
             allowed_commands=allowed_command_values,
             validation_read_paths=validation_read_values,
             validation_output_paths=validation_output_values,
+            _validation_loopback_ports=_validation_loopback_ports,
             _validation_loopback=_validation_loopback,
+            _validation_loopback_deny_ports=_validation_loopback_deny_ports,
         )
         if job is not None:
             job.agent = agent
@@ -6133,6 +6197,8 @@ async def _run_qwen_agent_impl(
                 "reasoned code repair rounds."
             ),
         }.get(kind, f"Agent execution failed during {current_stage}.")
+        if isinstance(exc, AgentGenerationHTTPError):
+            failure_reason += exc.memory_hint
         elapsed_ms = _elapsed_ms(started)
         failure_result = AgentResult(
             status=failure_status,

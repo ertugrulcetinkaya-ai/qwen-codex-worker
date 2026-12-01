@@ -1,22 +1,26 @@
-# Local Qwen delegation
+# Local Qwen handoffs
 
-For a small, bounded coding change in this repository, automatically use the
-`qwen_patch` MCP tool to draft a patch when the relevant files are known and the
-change fits within a few existing files. Send only the task and the selected
-source files. The tool returns a diff and does not apply it; inspect every file
-header and hunk, apply only an acceptable patch, then run the requested checks
-and report their actual results.
+Use a managed handoff for a bounded implementation task when the target paths
+and an independent acceptance test are known. Send only the task and necessary
+source scopes. Keep credentials, private keys, `.env*` files, and unrelated
+personal data outside all scopes. Handle security, sandbox or permission changes,
+destructive actions, production settings, and broad design work directly.
 
-Do not delegate credential handling, authentication changes, sandbox policy,
-security fixes, production oMLX settings, destructive changes, or broad design
-work to the local model. Never include secrets, `.env*` files, private keys,
-credentials, or unrelated personal data in a worker request. Do not ask the
-worker to run shell commands or modify files outside the supplied file list.
+1. Call `qwen_handoff_prepare` with the target, paths to snapshot, writable and
+   read-only scopes, and trusted host validation commands. Declare only the
+   specific local TCP ports validation requires. For a trusted validator that
+   binds ephemeral ports, use `validation_loopback=true` and list other local
+   service ports in `validation_loopback_deny_ports`. The worker blocks the
+   model endpoint port automatically.
+2. Call `qwen_handoff_run`. Require a ready handoff whose host validation reports
+   `status="validated"`; the model's `done` response alone is insufficient.
+3. Read every header and hunk in the returned patch. Verify the scope,
+   correctness, and SHA-256 before applying it.
+4. Call `qwen_handoff_apply` with the reviewed patch digest.
+5. Rerun the same acceptance command in the actual target and record the result.
+6. Call `qwen_handoff_cleanup` after preserving the reviewed patch and test
+   evidence needed for the task.
 
-The MCP connection exposes `qwen_patch` and `qwen_agent`. Prefer `qwen_agent` for
-small coding tasks that need read/grep discovery or host-run validation; its MCP
-entry point accepts only a child directory of the system temporary root. Use a
-disposable checkout, narrow writable scopes, explicit read-only scopes, an exact
-command allowlist, and required validation commands. Never treat a model's
-`done` response as validation evidence; only `status="validated"` means the
-host validation commands passed.
+Use `qwen_patch` only when the user explicitly requests a read-only draft.
+It receives the task and selected UTF-8 source files and returns a proposed
+diff. Do not give it write or command-execution authority.

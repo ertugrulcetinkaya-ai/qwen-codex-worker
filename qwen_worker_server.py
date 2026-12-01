@@ -1168,6 +1168,18 @@ async def _parse_chat_completion_stream(
     )
 
 
+def _generation_memory_hint(status_code: int, model: str) -> str:
+    if status_code != 507:
+        return ""
+    if "flash-next" in model.casefold():
+        return (
+            " Flash-Next requires oMLX.app 0.7.0 (build 2987) or newer "
+            "(check which omlx), qwen4_ple_ssd_offload=true, "
+            "and iogpu.wired_limit_mb >= 86016."
+        )
+    return " Check the oMLX memory ceiling or use a smaller model."
+
+
 async def _generate_stream(
     client: httpx.AsyncClient,
     base_url: str,
@@ -1213,6 +1225,7 @@ async def _generate_stream(
                     raise RuntimeError(
                         f"GENERATION_HTTP attempts={attempts} status={response.status_code} "
                         f"headers_ms={headers_ms}: {excerpt}"
+                        f"{_generation_memory_hint(response.status_code, model)}"
                     )
                 return (
                     await _parse_chat_completion_stream(
@@ -1516,18 +1529,23 @@ async def qwen_handoff_prepare(
     target: str, task: str, write_paths: list[str], read_only: list[str],
     snapshot_paths: list[str], validation_commands: list[str],
     validation_read_paths: list[str], validation_output_paths: list[str],
+    validation_loopback_ports: list[int] | None = None,
     validation_loopback: bool = False,
+    validation_loopback_deny_ports: list[int] | None = None,
 ) -> dict[str, Any]:
     """Create a handoff from selected project paths and a trusted validation recipe.
 
-    validation_loopback is off by default. If true, host validation can bind and
-    connect to any localhost TCP port; model commands remain network-denied.
+    Host validation defaults to no network. Use validation_loopback_ports for
+    fixed localhost TCP ports or validation_loopback for ephemeral ports.
+    The QWEN_BASE_URL port and validation_loopback_deny_ports are excluded.
     """
     from qwen_handoff import prepare
     return await asyncio.to_thread(prepare, target, task, write_paths, read_only,
                                    snapshot_paths, validation_commands,
                                    validation_read_paths, validation_output_paths,
-                                   validation_loopback)
+                                   validation_loopback_ports=validation_loopback_ports,
+                                   validation_loopback=validation_loopback,
+                                   validation_loopback_deny_ports=validation_loopback_deny_ports)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))

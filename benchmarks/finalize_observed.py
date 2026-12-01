@@ -40,4 +40,5 @@ for root in map(Path, sys.argv[2:]):
         r['unexpected_lib_changes'] = unexpected
         if unexpected:
             r['accepted'] = False
+        r.update(runner.outcome(r))
         result_file.write_text(json.dumps(r, indent=2) + '\n')

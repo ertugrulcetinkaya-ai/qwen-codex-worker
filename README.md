@@ -70,12 +70,13 @@ permissions represented by Git patches; other modes are rejected before target
 application. Selected snapshots are limited to 5,000
 paths and 128 MB.
 
-The default validation sandbox denies network access. A trusted recipe may
-explicitly set `validation_loopback=true` for tools such as Flutter's test
-runner. It allows loopback binding and connections to **all local TCP ports**
-for host validation only; model-selected commands remain network-denied and
-non-loopback network remains denied. Enable it only when the chosen validation
-code and the local services are trusted. Flutter validation additionally gets
+The validation sandbox defaults to no network. A trusted recipe can list
+fixed localhost TCP ports in `validation_loopback_ports`. For validators that
+bind ephemeral TCP ports, such as Flutter tests, set `validation_loopback=true`.
+This lets host validation bind, accept, and connect over localhost TCP. The
+`QWEN_BASE_URL` port is always denied. Add other local service ports to
+`validation_loopback_deny_ports` as needed. Model-selected commands have no
+network access. Flutter validation additionally gets
 metadata-only access to the installed Flutter tool's public pub-cache
 `pubspec.yaml` files, so it can recognize cached tool dependencies; source
 content in that cache is not granted. [macOS sandbox reference](https://github.com/anthropics/sandbox-runtime/blob/main/src/sandbox/macos-sandbox-utils.ts)
@@ -118,6 +119,21 @@ and proxy environment variables are not supported; model traffic is direct to
 the validated loopback endpoint.
 
 For oMLX, `QWEN_MODEL` selects the model identifier returned by `/v1/models`.
+The default is `Qwen3.8-Flash-Next-oQ4e-mtp`. It requires:
+
+- oMLX.app 0.7.0 (build 2987) or newer. Run `which omlx` to verify which
+  installation your shell uses. Homebrew oMLX 0.6.3rc2 lacks Qwen4-Exp PLE SSD support.
+- `qwen4_ple_ssd_offload=true` in the Flash-Next model settings.
+- `iogpu.wired_limit_mb >= 86016`. Check it with `sysctl iogpu.wired_limit_mb`.
+  mmap mode needs about 78.0 GB, which exceeds the 77.76 GB macOS default limit.
+
+To use the fallback model, set `QWEN_MODEL=Qwen3.8-27B-oQ8e-mtp` in the worker
+environment.
+
+An HTTP 507 from `/v1/chat/completions` includes a model-specific diagnostic.
+For Flash-Next it lists the requirements above. For other models it suggests
+checking the oMLX memory ceiling or using a smaller model.
+
 The worker reads `auth.api_key` from `~/.omlx/settings.json` at startup, requires
 that file to be owned by the current user and inaccessible to group/other users,
 and sends it only as an in-memory Bearer header to `/v1/models` and
@@ -429,15 +445,13 @@ project scopes are recorded and rolled back when a command fails.
 On macOS, host validation may read and execute from the active Apple developer
 toolchain after the host resolves it and confirms it is Command Line Tools or an
 Xcode developer directory under Applications. When a host validation command
-resolves to an installed Flutter SDK, it may also write to that SDK's existing
-`bin/cache` directory so Flutter can update its stamp files. This SDK access is
-limited to host validation; model-selected commands do not receive it. If a
-Flutter command reports a denied SDK-cache write, the worker treats it as a
-failure even when Flutter exits with status zero. The
-validation process receives the resolved Apple toolchain as DEVELOPER_DIR;
-network denial, declared project read scopes, and scratch-only writes remain in
-force outside the explicitly declared generated output paths and Flutter SDK
-cache.
+resolves to an installed Flutter SDK, warm startup can write only these
+top-level regular files in its existing `bin/cache`: `engine.stamp`,
+`engine.stamp.tmp.<pid>` (for the atomic rename), `engine.realm`, and
+`lockfile`. The rest of the SDK cache is read-only, including `dart-sdk/`,
+`artifacts/`, `pkg/`, and executable snapshots. Prepare or update the SDK
+outside the validation sandbox. A denied SDK-cache write fails validation
+even if Flutter exits with status zero.
 
 Agent model context is deterministic and character-bounded: it keeps the stable
 task/scopes context, metadata-only filesystem state, and at most six recent

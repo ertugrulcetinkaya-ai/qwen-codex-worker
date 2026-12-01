@@ -7,13 +7,13 @@ Bir görev sınıfında, Flutter `samples` revizyonu `a858f4701ee4f5c6e645080d2a
 | İstemci / kol | Kabul / tüm girişim | Gözlenen istemci girdi + çıktı / kabul | Önbellekten girdi | Kaydedilen süre (s) | Devralma |
 |---|---:|---:|---:|---:|---|
 | Codex doğrudan | 1/1 | 152.764 | 137.984 | 32,499 | Yok |
-| Codex devirli | 1/1 | 180.326 | 164.864 | 43,029 | MCP hazırlama onay politikasında reddedildi; Codex doğrudan düzeltti |
+| Codex devirli | 0/1 | Ölçülemez | 164.864 | 43,029 | MCP hazırlama onay politikasında reddedildi; Codex doğrudan düzeltti |
 | Claude doğrudan | 1/2 | 98.178 | 84.508 | 20,073 | Yok; bir başlangıç hatası |
 | Claude devirli | 1/2 | 142.097 | 127.144 | 51,617 | Yok; bir başlangıç hatası |
 
 Süreler bütün girişimlerin istemci süresi ile koşucunun ayrıca çalıştırdığı hedef testini toplar; bu deneyde kopya hazırlama ve başlangıç testinin duvar saati kaydedilmedi. Dolayısıyla bunlar tüm iş süresi değil, alt sınırdır. Sonraki koşularda koşucu süreyi kopya hazırlamadan başlatır. Kullanım sütunu aynı istemci oturumunun hazırlama, devir, inceleme, devralma ve kendi hedef testi dahil tüm turlarını içerir; fakat bu karşılaştırmayı dışarıdan hazırlayan ve sonradan inceleyen mevcut üst model oturumunun tokenları alınamadı. Bu yüzden tam üst model tüketimi / kabul oranı **hesaplanamaz**; tablodaki oran yalnız gözlenen istemci tokenlarıdır. Ayrı oturum maliyeti sıfır varsayılmadı. CLI ayrıştırıcısında prompt reddedilen iki girişimde model oturumu başlamadığı ham hata ve boş olay akışıyla doğrulandığından bu iki girişimin istemci tokenı sıfırdır. Kota verisi kullanılmadı.
 
-Claude devirli koşuda worker `Qwen3.8-27B-oQ8e-mtp`, `non-thinking` profiliyle beş model çağrısında **11.801 girdi ve 245 çıktı tokenı** bildirdi; worker görevi `c08fc7784c50`, devir kimliği `cd043cbeb7554bf0a09a3d5d813e9144`. Yama incelendi, ayrı MCP işlemiyle uygulandı ve hedef test geçti. Sayaçlar [aynı deneme kaydında](results/2026-11-30-retry/favorites-idempotence-claude-qwen/result.json). Codex devirli kolda worker çağrısı başlamadığı için Qwen tüketimi gözlenmedi; başarılı hedef doğrudan devralmanın sonucudur.
+Claude devirli koşuda worker `Qwen3.8-27B-oQ8e-mtp`, `non-thinking` profiliyle beş model çağrısında **11.801 girdi ve 245 çıktı tokenı** bildirdi; worker görevi `c08fc7784c50`, devir kimliği `cd043cbeb7554bf0a09a3d5d813e9144`. Yama incelendi, ayrı MCP işlemiyle uygulandı ve hedef test geçti. Sayaçlar [aynı deneme kaydında](results/2026-11-30-retry/favorites-idempotence-claude-qwen/result.json). Codex devirli kolda worker çağrısı başlamadı. Doğrudan devralma hedef testini geçirdi; bu kayıt hedef başarısı olarak saklandı ve Qwen kabulü 0 olarak sayıldı.
 
 Tek örnekte Claude'un iki kolunda da kabul testi geçti, ancak gözlenen istemci tokenı devirde 43.919 daha yüksek ve kaydedilen süre daha uzundu. Codex devirli kol gerçek Qwen karşılaştırması değildir. Bir görev, bir gerçek devir ve ölçülemeyen dış üst model tüketimiyle hiçbir sınıf için varsayılan devir veya tasarruf kararı önerilemez. Ayrıca yerel model dosyasının hash'i sabitlenmediğinden model adı aynı olsa bile tekrarda ağırlık eşitliği doğrulanmış değildir.
 
