@@ -1443,6 +1443,7 @@ async def qwen_agent(
     profile: str = "non-thinking",
     resume: bool = False,
     job_timeout_seconds: float = 900,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     """Edit explicit files in a disposable temporary sandbox and run host validation.
 
@@ -1456,6 +1457,8 @@ async def qwen_agent(
     retains the legacy behavior of running validation_commands after every edit.
     Set resume=True to revalidate existing partial work first and continue only if it fails.
     job_timeout_seconds bounds the whole invocation (maximum 3600 seconds).
+    The host assigns a stable task_id to each sandbox and returns it in the result. Reuse
+    that ID when continuing the same sandbox; a different ID is rejected.
     """
     from qwen_agent_profiles import normalize_profile, run_qwen_agent_profile
 
@@ -1477,6 +1480,7 @@ async def qwen_agent(
         max_actions=max_actions,
         resume=resume,
         job_timeout_seconds=job_timeout_seconds,
+        task_id=task_id,
     )
     return result
 

@@ -23,7 +23,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -60,6 +59,17 @@ from qwen_input_limits import (
 from qwen_omlx_auth import api_headers as _omlx_api_headers
 from qwen_path_policy import FORBIDDEN_BASENAMES
 from qwen_path_policy import is_forbidden_path as _is_forbidden_path
+from qwen_task_budget import (
+    MAX_VALIDATION_REPAIR_ROUNDS,
+    RepairBudgetBlocked,
+    RepairBudgetCompleted,
+    RepairBudgetError,
+    RepairBudgetExhausted,
+    RepairBudgetIdentityError,
+    RepairBudgetStorageError,
+    RepairBudgetStore,
+    validate_task_id,
+)
 from qwen_worker_server import (
     DEFAULT_MODEL,
     HTTP_TIMEOUT,
@@ -186,7 +196,8 @@ MAX_AGENT_STATE_EVENTS = 100
 MAX_AGENT_VALIDATION_FAILURE_CHARS = 8_000
 MAX_AGENT_CONTEXT_LIST_CHARS = 4_000
 MAX_PINNED_FAILURE_CHARS = 4_000
-MAX_VALIDATION_ROUNDS = 3
+# Allow one initial host check followed by at most three code repair rounds.
+MAX_VALIDATION_ROUNDS = MAX_VALIDATION_REPAIR_ROUNDS + 1
 AGENT_SYSTEM_PROMPT = """You are a constrained code implementation worker operating only inside the
 explicit sandbox supplied by the caller.
 
@@ -1259,12 +1270,20 @@ class AgentResult:
     post_edit_validation_runs: int = 0
     post_edit_validation_failures: int = 0
     rollback_count: int = 0
-    task_id: str = ""
     last_stage: str = "DONE"
     resumable: bool = False
     first_token_ms: int | None = None
     reasoning_tokens: int | None = None
     response_parse_errors: int = 0
+    file_edit_actions: int = 0
+    repair_count: int = 0
+    max_actions: int | None = None
+    action_limit_usage: float | None = None
+    failure_kind: str | None = None
+    failure_reason: str | None = None
+    host_validation_status: str | None = None
+    last_host_validation: list[dict[str, Any]] | None = None
+    task_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1285,6 +1304,15 @@ class AgentResult:
             "post_edit_validation_runs": self.post_edit_validation_runs,
             "post_edit_validation_failures": self.post_edit_validation_failures,
             "rollback_count": self.rollback_count,
+            "file_edit_actions": self.file_edit_actions,
+            "repair_count": self.repair_count,
+            "max_actions": self.max_actions,
+            "action_limit_usage": self.action_limit_usage,
+            "failure_kind": self.failure_kind,
+            "failure_reason": self.failure_reason,
+            "host_validation_status": self.host_validation_status,
+            "last_host_validation": self.last_host_validation,
+            "task_id": self.task_id,
             "reasoning_chars": self.reasoning_chars,
             "elapsed_ms": self.elapsed_ms,
             "read_bytes": self.read_bytes,
@@ -1293,13 +1321,20 @@ class AgentResult:
             "validation_commands": self.validation_commands,
             "validation_failures": self.validation_failures,
             "validation_rounds": self.validation_rounds,
-            "task_id": self.task_id,
             "last_stage": self.last_stage,
             "resumable": self.resumable,
             "first_token_ms": self.first_token_ms,
             "reasoning_tokens": self.reasoning_tokens,
             "response_parse_errors": self.response_parse_errors,
         }
+
+
+class AgentExecutionFailure(RuntimeError):
+    """Execution failure that retains its host-observed metrics and status."""
+
+    def __init__(self, message: str, result: AgentResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 def _relative_path(value: Any, *, field: str = "path") -> str:
@@ -2927,16 +2962,52 @@ class ValidationResult:
     def passed(self) -> bool:
         return self.returncode == 0
 
+    @property
+    def failure_kind(self) -> str:
+        if self.passed:
+            return "passed"
+        output = f"{self.stderr}\n{self.stdout}".casefold()
+        launch_failure_markers = (
+            "bad interpreter",
+            "command not found",
+            "exec format error",
+            "validation command execution failed:",
+            "sandbox-exec:",
+        )
+        if any(marker in output for marker in launch_failure_markers) or re.search(
+            r"error opening .+:\s*operation not permitted", output
+        ):
+            return "infrastructure_error"
+        has_test_failure_summary = re.search(
+            r"\b(?:fail|failed|assertion|test suites?|tests? failed)\b",
+            output,
+        ) is not None
+        if self.returncode in {126, 127} and not has_test_failure_summary:
+            return "infrastructure_error"
+        return "test_failure"
+
     def feedback(self, validation_round: int) -> dict[str, Any]:
         return {
             "ok": False,
             "action": "validation",
             "command": self.command,
             "returncode": self.returncode,
+            "failure_kind": self.failure_kind,
             "stdout": self.stdout,
             "stderr": self.stderr,
             "validation_round": validation_round,
         }
+
+
+def _validation_result_record(result: ValidationResult, *, cwd: Path) -> dict[str, Any]:
+    """Keep bounded status metadata without copying command output into results."""
+    return {
+        "command": result.command,
+        "cwd": str(cwd),
+        "returncode": result.returncode,
+        "passed": result.passed,
+        "failure_kind": result.failure_kind,
+    }
 
 
 @dataclass
@@ -3038,6 +3109,22 @@ class ValidationPolicy:
         parsed: list[tuple[str, ...]] = []
         for command in requested:
             argv = _parse_command(command)
+            executable_name = Path(argv[0]).name.casefold()
+            if executable_name in {
+                "npm",
+                "npx",
+                "pnpm",
+                "yarn",
+                "bun",
+                "sh",
+                "bash",
+                "zsh",
+            } or "/node_modules/.bin/" in argv[0].replace("\\", "/"):
+                raise AgentError(
+                    "host validation must invoke a direct executable with an "
+                    "explicit argv; package-manager, shell, and node_modules/.bin "
+                    "wrappers are not supported"
+                )
             parsed.append(argv)
         return cls(tuple(parsed))
 
@@ -3698,8 +3785,13 @@ def _command_sandbox_available() -> bool:
     return True
 
 
-def _task_id() -> str:
-    return uuid.uuid4().hex[:12]
+def _task_id(value: str | None = None) -> str | None:
+    return validate_task_id(value) if value is not None else None
+
+
+def _repair_budget_store() -> RepairBudgetStore:
+    """Return the host-owned store; model sandboxes never receive its path."""
+    return RepairBudgetStore()
 
 
 def _sandbox_basename(sandbox: str | Path) -> str:
@@ -3872,6 +3964,22 @@ def _diagnostic(
 def _error_kind(exc: BaseException, *, stage: str) -> str:
     if isinstance(exc, InputLimitError):
         return exc.code.lower()
+    if isinstance(exc, RepairBudgetExhausted):
+        return "validation_repair_limit"
+    if isinstance(exc, RepairBudgetBlocked):
+        if exc.reason == "repair_budget_exhausted":
+            return "validation_repair_limit"
+        if exc.reason == "agent_infrastructure_error":
+            return "agent_infrastructure_error"
+        return "validation_infrastructure_error"
+    if isinstance(exc, RepairBudgetCompleted):
+        return "task_already_completed"
+    if isinstance(exc, RepairBudgetIdentityError):
+        return "task_identity_mismatch"
+    if isinstance(exc, RepairBudgetStorageError):
+        return "repair_budget_infrastructure_error"
+    if isinstance(exc, RepairBudgetError):
+        return "repair_budget_infrastructure_error"
     message = str(exc).lower()
     for endpoint_kind in (
         "endpoint_not_configured",
@@ -3926,11 +4034,50 @@ def _error_kind(exc: BaseException, *, stage: str) -> str:
         return "invalid_json"
     if "action limit" in message or "action_limit" in message:
         return "action_limit"
+    if "validation infrastructure" in message or "validation_infrastructure" in message:
+        return "validation_infrastructure_error"
+    if "validation repair limit" in message or "validation_repair_limit" in message:
+        return "validation_repair_limit"
     if "validation limit" in message or "validation_limit" in message:
         return "validation_limit"
     if stage == "ACTION_VALIDATE":
         return "action_invalid"
     return type(exc).__name__.lower()
+
+
+_AGENT_INFRASTRUCTURE_ERROR_KINDS = {
+    "agent_infrastructure_error",
+    "endpoint_not_configured",
+    "endpoint_invalid_url",
+    "endpoint_invalid_scheme",
+    "endpoint_credentials_not_allowed",
+    "endpoint_query_fragment_not_allowed",
+    "endpoint_remote_not_allowed",
+    "endpoint_unreachable",
+    "timeout",
+    "http_error",
+    "generation_deadline",
+    "agent_generation_deadline",
+    "generation_connect_timeout",
+    "generation_pool_timeout",
+    "generation_connect_error",
+    "generation_read_timeout",
+    "generation_write_timeout",
+    "generation_read_error",
+    "agent_generation_connect_timeout",
+    "agent_generation_pool_timeout",
+    "agent_generation_connect_error",
+    "agent_generation_read_timeout",
+    "agent_generation_write_timeout",
+    "agent_generation_read_error",
+}
+
+
+def _is_agent_infrastructure_error(kind: str, stage: str) -> bool:
+    return (
+        stage == "ENDPOINT_CONNECT"
+        or kind in _AGENT_INFRASTRUCTURE_ERROR_KINDS
+    )
 
 
 def _validate_task_text(task: str) -> str:
@@ -4480,6 +4627,7 @@ async def run_qwen_agent(
     validation_failure: str | None = None,
     max_actions: int = MAX_AGENT_ACTIONS,
     resume: bool = False,
+    task_id: str | None = None,
     job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS,
     profile: str = "non-thinking",
     _on_validated: Callable[[], Any] | None = None,
@@ -4520,7 +4668,7 @@ async def run_qwen_agent(
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise AgentError("sandbox is already in use") from exc
-        job = JobControl(_task_id(), str(root), threading.Event())
+        job = JobControl(task_id or "unassigned", str(root), threading.Event())
         with _job_statuses_lock:
             _job_statuses[job.sandbox] = job
         token = _job_control.set(job)
@@ -4538,7 +4686,7 @@ async def run_qwen_agent(
                         validation_output_paths=validation_output_paths,
                         validation_failure=validation_failure,
                         max_actions=max_actions, resume=resume, profile=profile,
-                        _validation_loopback=_validation_loopback,
+                        _validation_loopback=_validation_loopback, task_id=task_id,
                     )
                     if result.validated and result.status == "validated" and _on_validated is not None:
                         await _run_blocking(_on_validated)
@@ -4561,6 +4709,11 @@ async def run_qwen_agent(
                     task_id=job.task_id, last_stage=job.last_stage,
                     resumable=job.resumable,
                 )
+            except AgentExecutionFailure as exc:
+                job.status = exc.result.status
+                exc.result = replace(exc.result, last_stage=job.last_stage,
+                                     resumable=job.resumable and exc.result.status != "infrastructure_error")
+                raise
             except asyncio.CancelledError:
                 job.cancel.set()
                 job.status = "cancelled"
@@ -4590,9 +4743,12 @@ async def _run_qwen_agent_impl(
     resume: bool = False,
     profile: str = "non-thinking",
     _validation_loopback: bool = False,
+    task_id: str | None = None,
 ) -> AgentResult:
     job = _job_control.get()
-    task_id = job.task_id if job is not None else _task_id()
+    requested_task_id = _task_id(task_id)
+    task_id = requested_task_id or "unassigned"
+    repair_budget_store = _repair_budget_store()
     sandbox_name = "sandbox"
     started = time.monotonic()
     current_stage = "PRECHECK"
@@ -4611,7 +4767,14 @@ async def _run_qwen_agent_impl(
     protocol_error_streak = 0
     post_edit_validation_runs = 0
     post_edit_validation_failures = 0
+    file_edit_actions = 0
+    repair_count = 0
+    repair_reservation_pending = False
+    repair_required_before_model = False
     agent: SandboxAgent | None = None
+    validation_policy: ValidationPolicy | None = None
+    validation_state: ValidationState | None = None
+    model: str | None = None
     pending_repair_read_path: str | None = None
     progress_guard = ActionProgressGuard()
 
@@ -4629,6 +4792,35 @@ async def _run_qwen_agent_impl(
             "generation_request_attempts": generation_request_attempts,
             "prefill_memory_retries": prefill_memory_retries,
         }
+
+    def reserve_code_repair() -> None:
+        nonlocal current_stage, repair_count, repair_reservation_pending
+        if not isinstance(task_id, str):
+            current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+            raise RepairBudgetStorageError(
+                "host task identity is unavailable for repair accounting"
+            )
+        try:
+            repair_count = repair_budget_store.reserve_repair(task_id)
+            repair_reservation_pending = True
+        except RepairBudgetExhausted:
+            current_stage = "VALIDATION_REPAIR_LIMIT"
+            raise
+        except RepairBudgetBlocked as exc:
+            try:
+                repair_count = repair_budget_store.snapshot(task_id).repairs_used
+            except RepairBudgetStorageError:
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise
+            current_stage = (
+                "VALIDATION_REPAIR_LIMIT"
+                if exc.reason == "repair_budget_exhausted"
+                else "VALIDATION_INFRASTRUCTURE_ERROR"
+            )
+            raise
+        except RepairBudgetStorageError:
+            current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+            raise
 
     try:
         (
@@ -4685,6 +4877,9 @@ async def _run_qwen_agent_impl(
                 "resume": resume,
             }
         )
+        task_id = repair_budget_store.assign_task_id(sandbox, requested_task_id)
+        if job is not None:
+            job.task_id = task_id
         sandbox_name = _sandbox_basename(sandbox)
         _diagnostic(task_id, sandbox_name, "PRECHECK", "start")
 
@@ -4721,10 +4916,93 @@ async def _run_qwen_agent_impl(
             raise AgentError("resume requires at least one host validation command")
         if job is not None:
             job.resumable = bool(validation_policy.commands)
+        try:
+            budget_snapshot = repair_budget_store.start_task(
+                task_id, allow_exhausted_resume=resume
+            )
+        except RepairBudgetExhausted:
+            try:
+                repair_count = repair_budget_store.snapshot(task_id).repairs_used
+            except RepairBudgetStorageError:
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise
+            current_stage = "VALIDATION_REPAIR_LIMIT"
+            raise
+        except RepairBudgetBlocked as exc:
+            try:
+                repair_count = repair_budget_store.snapshot(task_id).repairs_used
+            except RepairBudgetStorageError:
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise
+            current_stage = (
+                "VALIDATION_REPAIR_LIMIT"
+                if exc.reason == "repair_budget_exhausted"
+                else "VALIDATION_INFRASTRUCTURE_ERROR"
+            )
+            raise
+        except RepairBudgetCompleted:
+            current_stage = "TASK_ALREADY_COMPLETED"
+            raise
+        except RepairBudgetStorageError:
+            current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+            raise
+        repair_count = budget_snapshot.repairs_used
         validation_state = ValidationState()
         validation_runner = ValidationRunner(agent, validation_policy)
         post_edit_runner = ValidationRunner(agent, post_edit_policy)
         validation_round_limit = MAX_VALIDATION_ROUNDS + int(resume)
+        if validation_policy.commands and not resume:
+            current_stage = "VALIDATOR_PREFLIGHT"
+            _diagnostic(
+                task_id,
+                sandbox_name,
+                current_stage,
+                "start",
+                validation_commands=validation_policy.count,
+            )
+            preflight_results = await _run_blocking(validation_runner.run)
+            validation_state.last_results = tuple(preflight_results)
+            failed_preflight = [item for item in preflight_results if not item.passed]
+            if failed_preflight:
+                validation_state.failures_total += len(failed_preflight)
+            infrastructure_failure = next(
+                (
+                    item
+                    for item in failed_preflight
+                    if item.failure_kind == "infrastructure_error"
+                ),
+                None,
+            )
+            _diagnostic(
+                task_id,
+                sandbox_name,
+                current_stage,
+                "error" if infrastructure_failure else "ok",
+                test_failures=len(failed_preflight),
+                validation_commands=validation_policy.count,
+            )
+            if infrastructure_failure is not None:
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise RuntimeError(
+                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                    f"{infrastructure_failure.command} could not run"
+                )
+            if failed_preflight:
+                validation_failure = "\n".join(
+                    part
+                    for part in (
+                        validation_failure,
+                        "VALIDATOR_PREFLIGHT_FAILURES:\n"
+                        + "\n".join(
+                            _protocol_result(item.feedback(validation_round=0))
+                            for item in failed_preflight
+                        ),
+                    )
+                    if part
+                )
+                # Count the first repair, but only after the endpoint is known
+                # to be available and before asking the model to repair.
+                repair_required_before_model = True
         if resume:
             _diagnostic(
                 task_id,
@@ -4753,6 +5031,7 @@ async def _run_qwen_agent_impl(
             if validation_state.finish_round(
                 resume_results, agent.mutation_generation
             ):
+                repair_budget_store.complete_task(task_id)
                 _diagnostic(
                     task_id,
                     sandbox_name,
@@ -4812,8 +5091,27 @@ async def _run_qwen_agent_impl(
                     discovery_actions=progress_guard.discovery_actions,
                     protocol_errors=protocol_errors,
                     rollback_count=agent.rollback_count,
+                    file_edit_actions=file_edit_actions,
+                    repair_count=repair_count,
+                    max_actions=max_actions,
+                    action_limit_usage=0.0,
+                    host_validation_status="passed",
+                    task_id=task_id,
+                    last_host_validation=[
+                        _validation_result_record(item, cwd=agent.root)
+                        for item in validation_state.last_results
+                    ],
                 )
 
+            failed_resume_result = next(
+                item for item in resume_results if not item.passed
+            )
+            if failed_resume_result.failure_kind == "infrastructure_error":
+                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                raise RuntimeError(
+                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                    f"{failed_resume_result.command} could not run"
+                )
             validation_failure = "\n".join(
                 part
                 for part in (
@@ -4828,6 +5126,7 @@ async def _run_qwen_agent_impl(
                 if part
             )
             validation_state.prepare_retry()
+            repair_required_before_model = True
 
         conversation = AgentConversation(
             task,
@@ -4863,6 +5162,8 @@ async def _run_qwen_agent_impl(
             headers=_omlx_api_headers(),
         ) as client:
             preflight_attempts = await _preflight(client, base_url, model)
+            if repair_required_before_model:
+                reserve_code_repair()
             _diagnostic(
                 task_id,
                 sandbox_name,
@@ -4871,7 +5172,6 @@ async def _run_qwen_agent_impl(
                 attempts=preflight_attempts,
             )
             for action_number in range(1, max_actions + 1):
-                model_calls += 1
                 current_stage = "MODEL_REQUEST"
                 writable_paths = [
                     scope for scope, _is_directory in agent.writable_scopes
@@ -4954,6 +5254,7 @@ async def _run_qwen_agent_impl(
                         f"{edit_instruction}\n{target_scope_instruction}"
                     )
                 messages, history_stats = conversation.snapshot(required_instruction=edit_instruction)
+                model_calls += 1
                 _diagnostic(
                     task_id,
                     sandbox_name,
@@ -4986,6 +5287,7 @@ async def _run_qwen_agent_impl(
                     generation = await _generate_agent_turn(
                         client, base_url, model, messages, profile=profile
                     )
+                repair_reservation_pending = False
                 _diagnostic(
                     task_id,
                     sandbox_name,
@@ -5088,6 +5390,9 @@ async def _run_qwen_agent_impl(
                         feedback_chars=len(result_content),
                     )
                     continue
+
+                if action.get("action") in {"replace", "write"}:
+                    file_edit_actions += 1
 
                 _diagnostic(
                     task_id,
@@ -5224,6 +5529,43 @@ async def _run_qwen_agent_impl(
                                 "edit a test or read-only dependency."
                             )
                     else:
+                        if (
+                            action.get("action") == "run"
+                            and isinstance(action.get("command"), str)
+                            and _parse_command(action["command"])
+                            in validation_policy.commands
+                            and result.get("ok") is not True
+                        ):
+                            raw_returncode = result.get("returncode")
+                            raw_stdout = result.get("stdout", "")
+                            raw_stderr = result.get("stderr", "")
+                            validation_result = ValidationResult(
+                                shlex.join(_parse_command(action["command"])),
+                                raw_returncode
+                                if isinstance(raw_returncode, int)
+                                and not isinstance(raw_returncode, bool)
+                                else 1,
+                                raw_stdout if isinstance(raw_stdout, str) else "",
+                                raw_stderr if isinstance(raw_stderr, str) else "",
+                            )
+                            validation_state.last_results = (validation_result,)
+                            validation_state.failures_total += 1
+                            validation_state.phase = ValidationPhase.FAILED
+                            validation_state.validated_generation = None
+                            validation_state.repair_required = True
+                            if validation_result.failure_kind == "infrastructure_error":
+                                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                                    f"{validation_result.command} could not run"
+                                )
+                            reserve_code_repair()
+                            result["validation_failure_kind"] = "test_failure"
+                            result["repair_directive"] = (
+                                "The allowlisted validation command ran and reported "
+                                "a test or compiler failure. Inspect its output and "
+                                "make one targeted in-scope code repair."
+                            )
                         protocol_error_streak = 0
                         _diagnostic(
                             task_id,
@@ -5304,6 +5646,16 @@ async def _run_qwen_agent_impl(
                                     "post-edit validation returned no results"
                                 )
                             post_edit_validation_failures += 1
+                            if (
+                                failed_post_edit_result.failure_kind
+                                == "infrastructure_error"
+                            ):
+                                current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                                raise RuntimeError(
+                                    "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                                    f"{failed_post_edit_result.command} could not run"
+                                )
+                            reserve_code_repair()
                             failure_feedback = failed_post_edit_result.feedback(
                                 validation_round=post_edit_validation_runs
                             )
@@ -5448,6 +5800,12 @@ async def _run_qwen_agent_impl(
                             post_edit_validation_runs=post_edit_validation_runs,
                             post_edit_validation_failures=post_edit_validation_failures,
                             rollback_count=agent.rollback_count,
+                            file_edit_actions=file_edit_actions,
+                            repair_count=repair_count,
+                            max_actions=max_actions,
+                            action_limit_usage=action_number / max_actions,
+                            host_validation_status="not_configured",
+                            task_id=task_id,
                         )
 
                     current_stage = "VALIDATION_START"
@@ -5482,6 +5840,7 @@ async def _run_qwen_agent_impl(
                     if validation_state.finish_round(
                         validation_results, agent.mutation_generation
                     ):
+                        repair_budget_store.complete_task(task_id)
                         _diagnostic(
                             task_id,
                             sandbox_name,
@@ -5535,6 +5894,16 @@ async def _run_qwen_agent_impl(
                             post_edit_validation_runs=post_edit_validation_runs,
                             post_edit_validation_failures=post_edit_validation_failures,
                             rollback_count=agent.rollback_count,
+                            file_edit_actions=file_edit_actions,
+                            repair_count=repair_count,
+                            max_actions=max_actions,
+                            action_limit_usage=action_number / max_actions,
+                            host_validation_status="passed",
+                            task_id=task_id,
+                            last_host_validation=[
+                                _validation_result_record(item, cwd=agent.root)
+                                for item in validation_state.last_results
+                            ],
                         )
 
                     failed_result = next(
@@ -5554,7 +5923,15 @@ async def _run_qwen_agent_impl(
                         )
                         + 1,
                         returncode=failed_result.returncode,
+                        failure_kind=failed_result.failure_kind,
                     )
+                    if failed_result.failure_kind == "infrastructure_error":
+                        current_stage = "VALIDATION_INFRASTRUCTURE_ERROR"
+                        raise RuntimeError(
+                            "AGENT_VALIDATION_INFRASTRUCTURE_ERROR: "
+                            f"{failed_result.command} could not run"
+                        )
+                    reserve_code_repair()
                     if validation_state.validation_rounds >= validation_round_limit:
                         raise RuntimeError(
                             f"AGENT_VALIDATION_LIMIT: {validation_round_limit}"
@@ -5613,6 +5990,30 @@ async def _run_qwen_agent_impl(
                 failed_generation_token_cap = int(generation_failure.group(2))
                 prefill_memory_retries += int(generation_failure.group(3))
         kind = _error_kind(exc, stage=current_stage)
+        agent_infrastructure_failure = _is_agent_infrastructure_error(
+            kind, current_stage
+        )
+        if repair_reservation_pending:
+            try:
+                repair_count = repair_budget_store.release_repair(task_id)
+                repair_reservation_pending = False
+            except RepairBudgetError:
+                kind = "repair_budget_infrastructure_error"
+                agent_infrastructure_failure = False
+        if kind == "validation_infrastructure_error":
+            try:
+                repair_budget_store.block_task(
+                    task_id, "validation_infrastructure_error"
+                )
+            except RepairBudgetStorageError:
+                kind = "repair_budget_infrastructure_error"
+        elif agent_infrastructure_failure:
+            try:
+                repair_budget_store.block_task(
+                    task_id, "agent_infrastructure_error"
+                )
+            except RepairBudgetStorageError:
+                kind = "repair_budget_infrastructure_error"
         _diagnostic(
             task_id,
             sandbox_name,
@@ -5641,4 +6042,155 @@ async def _run_qwen_agent_impl(
             rollback_count=agent.rollback_count if agent is not None else 0,
             elapsed_ms=_elapsed_ms(started),
         )
-        raise
+        if agent is None or current_stage == "PRECHECK":
+            raise
+
+        failure_status = (
+            "action_limit"
+            if kind == "action_limit"
+            else "infrastructure_error"
+            if kind
+            in {
+                "agent_infrastructure_error",
+                "validation_infrastructure_error",
+                "repair_budget_infrastructure_error",
+            }
+            or agent_infrastructure_failure
+            else "host_validation_failed"
+            if kind
+            in {
+                "done_without_repair",
+                "validation_limit",
+                "validation_repair_limit",
+            }
+            else "failed"
+        )
+        validation_results = (
+            validation_state.last_results
+            if validation_state is not None and validation_state.last_results
+            else ()
+        )
+        if kind in {
+            "validation_infrastructure_error",
+            "repair_budget_infrastructure_error",
+        }:
+            host_validation_status = "infrastructure_error"
+        elif validation_policy is None or not validation_policy.commands:
+            host_validation_status = "not_configured"
+        elif not validation_results:
+            host_validation_status = "not_run"
+        elif all(result.passed for result in validation_results):
+            host_validation_status = "passed"
+        elif any(
+            result.failure_kind == "infrastructure_error"
+            for result in validation_results
+        ):
+            host_validation_status = "infrastructure_error"
+        else:
+            host_validation_status = "failed"
+
+        failure_reason = {
+            "action_limit": "Configured action budget was exhausted before completion.",
+            "done_without_repair": (
+                "Required host validation failed and the model repeated done "
+                "without repairing the sandbox."
+            ),
+            "validation_limit": (
+                "Required host validation did not pass within the allowed rounds."
+            ),
+            "validation_infrastructure_error": (
+                "Host validation could not run in the configured command sandbox; "
+                "the worker stopped without requesting a code repair."
+            ),
+            "agent_infrastructure_error": (
+                "The Qwen endpoint was unavailable; the task was blocked without "
+                "consuming a code repair."
+            ),
+            "endpoint_unreachable": (
+                "The Qwen endpoint was unavailable; the task was blocked without "
+                "consuming a code repair."
+            ),
+            "timeout": (
+                "The Qwen endpoint timed out; the task was blocked without "
+                "consuming a code repair."
+            ),
+            "http_error": (
+                "The Qwen endpoint returned an HTTP error; the task was blocked "
+                "without consuming a code repair."
+            ),
+            "repair_budget_infrastructure_error": (
+                "The host could not securely read or update the persistent repair "
+                "budget; the worker stopped without requesting a code repair."
+            ),
+            "task_already_completed": (
+                "This host-issued sandbox task was already completed."
+            ),
+            "task_identity_mismatch": (
+                "The continuation ID does not match this host-issued sandbox task."
+            ),
+            "validation_repair_limit": (
+                "Required host validation still fails after the maximum of three "
+                "reasoned code repair rounds."
+            ),
+        }.get(kind, f"Agent execution failed during {current_stage}.")
+        elapsed_ms = _elapsed_ms(started)
+        failure_result = AgentResult(
+            status=failure_status,
+            actions=model_calls,
+            files_changed=sorted(agent.changed_paths),
+            model_calls=model_calls,
+            reasoning_chars=reasoning_chars,
+            elapsed_ms=elapsed_ms,
+            read_bytes=agent.read_bytes,
+            write_bytes=agent.write_bytes,
+            validated=False,
+            validation_commands=(validation_policy.count if validation_policy else 0),
+            validation_failures=(
+                validation_state.failures_total if validation_state else 0
+            ),
+            validation_rounds=(
+                validation_state.validation_rounds if validation_state else 0
+            ),
+            **token_metrics(),
+            model=model,
+            repeated_actions=progress_guard.repeated_actions,
+            discovery_actions=progress_guard.discovery_actions,
+            protocol_errors=protocol_errors,
+            post_edit_validation_runs=post_edit_validation_runs,
+            post_edit_validation_failures=post_edit_validation_failures,
+            rollback_count=agent.rollback_count,
+            file_edit_actions=file_edit_actions,
+            repair_count=repair_count,
+            max_actions=max_actions if isinstance(max_actions, int) else None,
+            action_limit_usage=(
+                min(model_calls / max_actions, 1.0)
+                if isinstance(max_actions, int) and max_actions > 0
+                else None
+            ),
+            failure_kind=kind,
+            failure_reason=failure_reason,
+            host_validation_status=host_validation_status,
+            task_id=task_id,
+            last_host_validation=(
+                [
+                    _validation_result_record(result, cwd=agent.root)
+                    for result in validation_results
+                ]
+                if validation_results
+                else None
+            ),
+        )
+        _diagnostic(
+            task_id,
+            sandbox_name,
+            "RESULT",
+            "failed",
+            result_status=failure_status,
+            validated=False,
+            host_validation_status=host_validation_status,
+            max_actions=max_actions,
+            action_limit_usage=failure_result.action_limit_usage,
+            file_edit_actions=file_edit_actions,
+            repair_count=repair_count,
+        )
+        raise AgentExecutionFailure(str(exc), failure_result) from exc

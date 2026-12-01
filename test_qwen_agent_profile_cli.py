@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -7,6 +9,32 @@ import qwen_agent_cli
 
 
 class QwenAgentProfileCliTests(unittest.TestCase):
+    def test_failed_result_is_printed_and_returns_nonzero(self):
+        output = io.StringIO()
+        failure_result = {
+            "status": "action_limit",
+            "validated": False,
+            "failure_kind": "action_limit",
+            "model_calls": 4,
+        }
+        with patch.object(
+            qwen_agent_cli,
+            "run_qwen_agent_profile",
+            new=AsyncMock(return_value=failure_result),
+        ), contextlib.redirect_stdout(output):
+            exit_code = qwen_agent_cli.main(
+                [
+                    "--sandbox",
+                    "/tmp/sandbox",
+                    "--allow",
+                    "/tmp/sandbox",
+                    "--task",
+                    "example task",
+                ]
+            )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(output.getvalue()), failure_result)
+
     def test_parse_json_request_defaults_profile_to_non_thinking(self):
         raw = json.dumps(
             {

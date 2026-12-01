@@ -171,15 +171,44 @@ of `allowed_commands`. A command listed only in `validation_commands` (or only
 with `--validation-command` in flag mode) can be run by the host, not by the
 model. Existing requests listing the same command in both lists remain valid:
 the model may run it with model permissions, and the host runs it with validation
-permissions. Both paths use the command parser and sandbox. When the model says `done`,
+permissions. Both paths use the command parser and sandbox.
+The host runs the configured
+validators once before contacting Qwen so it can distinguish a test failure
+from a validator launch or sandbox failure. A launch failure returns
+`status="infrastructure_error"` before any model call and permanently blocks
+that sandbox task without consuming a repair. A preflight test failure is sent
+as bounded context to Qwen.
+
+Validation commands are passed as explicit argv arrays and must start a direct
+executable. Package-manager wrappers (`npm`, `npx`, `yarn`, `pnpm`, `bun`),
+shell wrappers, and `node_modules/.bin` shims are rejected for host validation.
+On macOS, call the resolved Node executable with the real JavaScript entry
+files, for example:
+
+```text
+/opt/homebrew/bin/node mobile/node_modules/typescript/lib/tsc.js --noEmit -p mobile/tsconfig.json
+/opt/homebrew/bin/node mobile/node_modules/jest-cli/bin/jest.js --runInBand --config mobile/jest.config.js
+```
+
+When the model says `done`,
 that means only that it has finished editing. With no required validation
 commands the result is `status="done", validated=false`. With required
 commands, the host runs them sequentially after `done`; only when all return
 zero does the result become `status="validated", validated=true`. A failed
-validation is returned to the model as bounded feedback so it can repair the
-sandbox, with at most three validation rounds. A subsequent `done` after any
-successful `replace` or `write` mutation runs the required validation again;
-model-selected `run` results are never treated as proof of completion.
+test or compiler failure is returned to the model as bounded feedback, with at
+most three code repair rounds after the initial check. The repair budget is
+stored atomically in private, host-owned state and follows the host-issued
+`task_id` bound to a sandbox identity across separate tool calls and process
+restarts. Reusing the same sandbox without an ID resumes the same identity;
+supplying a different or unknown ID is rejected. Concurrent continuations
+share the same three-repair limit. Command-launch and
+sandbox failures are reported as `status="infrastructure_error"` and stop
+without requesting a code repair. A subsequent `done` after any successful
+`replace` or `write` mutation runs the required validation again; model-selected
+`run` results are never treated as proof of completion.
+If the configured Qwen endpoint is unavailable, the worker returns
+`status="infrastructure_error"`, refunds any repair reservation for which no
+model response was received, and blocks further calls for that task ID.
 
 Each job has a 900-second default wall-clock budget. Override it with MCP or
 JSON `job_timeout_seconds`, or CLI `--job-timeout-seconds`; the accepted range
@@ -209,6 +238,23 @@ empty final list never yields `validated`; an ordinary validation-free CLI run
 continues to return `status="done", validated=false`, while `--resume` requires
 at least one final command. A successful model-selected command cannot clear a
 failed host check or the record of an edit that failed an intermediate check.
+
+When execution stops before validation succeeds, the profile adapter returns a
+structured result with `validated=false` and a failure `status` (`action_limit`,
+`host_validation_failed`, `infrastructure_error`, or `failed`) instead of
+dropping the run metrics as an exception. `failure_kind`,
+`host_validation_status`, and the last validation record distinguish an
+exhausted action budget, a test failure, and an infrastructure failure. The last
+record includes the command, working directory, return code, and failure
+classification. Bounded stdout/stderr are sent as repair feedback but omitted
+from the returned summary. `host_validation_status` describes the latest host
+run; `validated` is the final completion gate. The result also reports `model_calls`,
+prompt/completion token totals,
+elapsed time, file edit actions, validation repair rounds, and configured
+action-budget usage. Reasoning tokens and token totals remain `null` when the
+host did not receive complete usage data for every model call.
+`status="validated", validated=true` is the only status that certifies
+completion after all required host commands passed.
 
 Commands use the macOS `sandbox-exec` backend fail-closed when it is available.
 Model-selected `run` commands can read only the declared readable scopes and

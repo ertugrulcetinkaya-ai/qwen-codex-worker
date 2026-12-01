@@ -228,7 +228,10 @@ async def run_qwen_agent_profile(
     """Bind a sandbox to a profile and pass it explicitly to the agent."""
     name = normalize_profile(profile)
     _claim_profile_sandbox(name, kwargs.get("sandbox"))
-    result = await qwen_agent.run_qwen_agent(profile=name, **kwargs)
+    try:
+        result = await qwen_agent.run_qwen_agent(profile=name, **kwargs)
+    except qwen_agent.AgentExecutionFailure as exc:
+        result = exc.result
     out = result.as_dict()
     out["profile"] = name
     out.setdefault("protocol_errors", 0)

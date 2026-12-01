@@ -195,6 +195,7 @@ class AgentMcpToolTests(unittest.IsolatedAsyncioTestCase):
                     validation_read_paths=["test", "src"],
                     validation_output_paths=[".dart_tool", "build"],
                     resume=True,
+                    task_id="f" * 32,
                 )
 
         self.assertTrue(result["validated"])
@@ -215,6 +216,7 @@ class AgentMcpToolTests(unittest.IsolatedAsyncioTestCase):
             request["validation_output_paths"], [".dart_tool", "build"]
         )
         self.assertTrue(request["resume"])
+        self.assertEqual(request["task_id"], "f" * 32)
 
     async def test_direct_edit_tool_rejects_repository_root(self):
         runner = mock.AsyncMock()
