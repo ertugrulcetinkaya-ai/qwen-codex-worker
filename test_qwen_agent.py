@@ -1912,6 +1912,29 @@ print('ephemeral allowed and forbidden sockets denied')
         self.assertLessEqual(len(result["stdout"].encode()), qwen_agent.MAX_COMMAND_OUTPUT_CHARS)
         self.assertLessEqual(len(result["stderr"].encode()), qwen_agent.MAX_COMMAND_OUTPUT_CHARS)
 
+    def test_validation_signals_only_processes_inside_its_sandbox(self):
+        with subprocess.Popen(["/bin/sleep", "60"]) as outside:
+            try:
+                code = f"""import errno, os, signal, subprocess
+
+try:
+    os.kill({outside.pid}, signal.SIGTERM)
+except PermissionError as error:
+    assert error.errno == errno.EPERM, error
+else:
+    raise AssertionError("signal to an outside process was permitted")
+
+child = subprocess.Popen(["/bin/sleep", "60"])
+os.kill(child.pid, signal.SIGTERM)
+assert child.wait(timeout=5) == -signal.SIGTERM
+"""
+                result, _agent = self._run_python(code, validation=True)
+                self.assertTrue(result["ok"], result)
+                self.assertIsNone(outside.poll())
+            finally:
+                if outside.poll() is None:
+                    outside.terminate()
+
     def test_timeout_kills_child_process_group(self):
         late_file = self.root / "late-child.txt"
         child_code = (

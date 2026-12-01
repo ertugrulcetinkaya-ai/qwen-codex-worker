@@ -3491,7 +3491,7 @@ def _macos_sandbox_profile(
         # system-network rules so network access remains denied by default.
         '(import "system.sb")',
         "(allow process-fork)",
-        "(allow signal)",
+        "(allow signal (target same-sandbox))",
         f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('SANDBOX_ROOT')}))",
         # Interpreters inspect their current working directory during startup;
         # grant access to the directory object itself, not its children.
