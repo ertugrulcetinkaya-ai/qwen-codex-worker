@@ -35,6 +35,8 @@ files = [
     "qwen_agent_cli.py",
     "qwen_agent_profiles.py",
     "qwen_input_limits.py",
+    "qwen_handoff.py",
+    "qwen_handoff_cli.py",
     "qwen_omlx_auth.py",
     "qwen_path_policy.py",
     "qwen_task_budget.py",
