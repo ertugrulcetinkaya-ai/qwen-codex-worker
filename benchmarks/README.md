@@ -43,3 +43,13 @@ Karşılaştırmalı koşu için bu bayrağı kaldırın. Gerektiğinde `--only`
 tek kol seçin ve diğer yerel servis portları için
 `--validation-loopback-deny-port PORT` bayrağını tekrarlayın. Managed
 doğrulamanın oMLX portu kısıtlaması da uygulanır.
+
+Virdim worker modeli varsayılan olarak `Qwen3.8-Flash-Next-oQ4e-mtp` ve
+`--worker-model` ile değiştirilebilir. Flutter Samples kendi manifestindeki
+worker modelini kullanır. Codex modeli `--codex-model` ile verilir veya
+`~/.codex/config.toml` dosyasının üst düzey `model` alanından okunur.
+Claude modeli `--claude-model` ile seçilir. Qwen kollarında
+`--worker-checkout` varsayılanı `~/Tools/qwen-codex-worker-main` ve Git HEAD
+değeri sonuca yazılır. Zaman sınırları sırasıyla `--job-timeout-seconds`
+(600), `--mcp-tool-timeout-seconds` (900) ve `--client-timeout-seconds`
+(1500) ile değiştirilebilir.

@@ -7,9 +7,9 @@ import json
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 if __package__:
@@ -24,6 +24,66 @@ REPO = HERE.parent
 MANIFEST = json.loads((HERE / 'manifest.json').read_text())
 TASK = MANIFEST['tasks'][0]
 SNAPSHOT = ['lib', 'test/pilot_favorites_test.dart', 'pubspec.yaml', 'pubspec.lock', '.dart_tool', 'build', '.pilot-deps']
+
+VIRDIM_WORKER_MODEL = 'Qwen3.8-Flash-Next-oQ4e-mtp'
+HANDOFF_TOOLS = ('qwen_handoff_prepare', 'qwen_handoff_run', 'qwen_handoff_apply')
+
+
+def positive_seconds(value):
+    seconds = int(value)
+    if seconds < 1:
+        raise argparse.ArgumentTypeError('expected a positive number of seconds')
+    return seconds
+
+
+def default_codex_model():
+    config_path = Path.home() / '.codex/config.toml'
+    try:
+        with config_path.open('rb') as config:
+            model = tomllib.load(config).get('model')
+    except (OSError, tomllib.TOMLDecodeError):
+        model = None
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('no default model in ~/.codex/config.toml; supply --codex-model')
+    return model
+
+
+def client_command(client, arm, model, worker, worker_model, tool_timeout, prompt):
+    qwen = arm == 'qwen'
+    env = {'QWEN_BASE_URL': 'http://127.0.0.1:8000/v1', 'QWEN_MODEL': worker_model}
+    servers = {}
+    if qwen:
+        servers['qwen_worker'] = {
+            'type': 'stdio',
+            'command': str(worker / '.venv/bin/python'),
+            'args': [str(worker / 'qwen_worker_server.py')],
+            'env': env,
+        }
+    if client == 'claude':
+        cmd = [
+            'claude', '-p', '--model', model, '--effort', 'medium', '--setting-sources', '',
+            '--strict-mcp-config', '--mcp-config', json.dumps({'mcpServers': servers}),
+            '--output-format', 'stream-json', '--verbose', prompt, '--allowedTools',
+            'Read', 'Edit', 'Write', 'Bash',
+        ]
+        if qwen:
+            cmd.extend('mcp__qwen_worker__' + tool for tool in HANDOFF_TOOLS)
+        return cmd
+
+    cmd = [
+        'codex', 'exec', '--ignore-user-config', '--ephemeral', '-s', 'workspace-write',
+        '-m', model, '-c', 'model_reasoning_effort="medium"',
+    ]
+    if qwen:
+        server = servers['qwen_worker']
+        for key in ('command', 'args'):
+            cmd.extend(['-c', f'mcp_servers.qwen_worker.{key}=' + json.dumps(server[key])])
+        cmd.extend(['-c', f'mcp_servers.qwen_worker.tool_timeout_sec={tool_timeout}'])
+        for key, value in env.items():
+            cmd.extend(['-c', f'mcp_servers.qwen_worker.env.{key}=' + json.dumps(value)])
+        for tool in HANDOFF_TOOLS:
+            cmd.extend(['-c', f'mcp_servers.qwen_worker.tools.{tool}.approval_mode="approve"'])
+    return [*cmd, '--json', '--skip-git-repo-check', prompt]
 
 
 def sha(path):
@@ -93,7 +153,19 @@ def worker_usage(events):
             item = event.get('item') or {}
             payload = item.get('result') or {}
             if isinstance(payload, dict):
-                payload = payload.get('structured_content', payload.get('structuredContent', payload))
+                result = payload
+                payload = result.get('structured_content') or result.get('structuredContent') or result
+                if 'validation' not in payload:
+                    for block in result.get('content', []):
+                        if not isinstance(block, dict) or block.get('type') != 'text':
+                            continue
+                        try:
+                            decoded = json.loads(block.get('text', ''))
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(decoded, dict) and 'validation' in decoded:
+                            payload = decoded
+                            break
         if not isinstance(payload, dict):
             continue
         validation = payload.get('validation')
@@ -119,6 +191,13 @@ def main():
     parser.add_argument('--only', choices=['codex-direct', 'codex-qwen', 'claude-direct', 'claude-qwen'], action='append')
     parser.add_argument('--validation-loopback-port', type=int, action='append', default=[])
     parser.add_argument('--validation-loopback-deny-port', type=int, action='append', default=[])
+    parser.add_argument('--worker-model', help='override the Virdim worker model')
+    parser.add_argument('--codex-model', help='override the default model in ~/.codex/config.toml')
+    parser.add_argument('--claude-model', default=MANIFEST['client_models']['claude'])
+    parser.add_argument('--worker-checkout', type=Path, default=Path('~/Tools/qwen-codex-worker-main'))
+    parser.add_argument('--job-timeout-seconds', type=positive_seconds, default=600)
+    parser.add_argument('--mcp-tool-timeout-seconds', type=positive_seconds, default=900)
+    parser.add_argument('--client-timeout-seconds', type=positive_seconds, default=1500)
     args = parser.parse_args()
     if args.baseline_only and args.only:
         parser.error('--baseline-only cannot be combined with --only')
@@ -128,11 +207,33 @@ def main():
         task = load_task(args.manifest) if virdim else TASK
     except (KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
+    if not virdim and args.worker_model:
+        parser.error('--worker-model is available only for Virdim manifests')
+    worker_model = (args.worker_model or VIRDIM_WORKER_MODEL) if virdim else MANIFEST['worker_model']
+    schedule = [(None, None)] if args.baseline_only else [
+        (client, arm) for client, arm in MANIFEST['schedule']
+        if not args.only or f'{client}-{arm}' in args.only
+    ]
+    models = {'claude': args.claude_model}
+    if any(client == 'codex' for client, _ in schedule):
+        try:
+            models['codex'] = args.codex_model or default_codex_model()
+        except ValueError as exc:
+            parser.error(str(exc))
+    worker = args.worker_checkout.expanduser().resolve()
+    worker_head = None
+
     rev = subprocess.check_output(
         ['git', '-C', str(args.upstream_checkout), 'rev-parse', 'HEAD'], text=True
     ).strip()
     if rev != (task['revision'] if virdim else MANIFEST['revision']):
         raise SystemExit('incorrect upstream revision')
+    if any(arm == 'qwen' for _, arm in schedule):
+        if not (worker / 'qwen_worker_server.py').is_file() or not (worker / '.venv/bin/python').is_file():
+            raise SystemExit('worker checkout requires qwen_worker_server.py and .venv/bin/python')
+        worker_head = subprocess.check_output(
+            ['git', '-C', str(worker), 'rev-parse', 'HEAD'], text=True
+        ).strip()
     if virdim:
         if args.prepared_project is not None or args.validation_loopback_port:
             parser.error('Virdim builds from its revision and uses the manifest loopback policy')
@@ -150,7 +251,7 @@ def main():
         if args.prepared_project is None:
             parser.error('Flutter Samples requires --prepared-project')
         for name, expected in MANIFEST['worker_source_sha256'].items():
-            if sha(REPO / name) != expected:
+            if sha((worker if worker_head else REPO) / name) != expected:
                 raise SystemExit('worker source differs from manifest: ' + name)
         source = args.prepared_project.resolve()
         writable = task['writable']
@@ -170,11 +271,8 @@ def main():
         raise SystemExit('acceptance fixture hash differs from manifest')
 
     args.results.mkdir(parents=True, exist_ok=True)
-    schedule = [(None, None)] if args.baseline_only else MANIFEST['schedule']
     for client, arm in schedule:
         trial = task['id'] + (f'-{client}-{arm}' if not args.baseline_only else '')
-        if args.only and client + '-' + arm not in args.only:
-            continue
         output = args.results / trial
         output.mkdir(exist_ok=False)
         trial_started = time.monotonic()
@@ -220,22 +318,22 @@ def main():
             common += (' Source files you may edit: ' + ', '.join(writable) +
                        '. Read-only context: ' + ', '.join(read_only) + '.')
         if arm == 'qwen':
-            prompt = (common + ' Use the qwen_worker MCP managed handoff: call qwen_handoff_prepare with exactly ' + json.dumps(request) +
-                      ', then qwen_handoff_run (profile non-thinking, job_timeout_seconds 180), inspect the patch, call qwen_handoff_apply with the returned patch SHA, and run the target acceptance command. If delegation fails, you may take over; report all failures and interventions.')
+            prompt = (
+                common + ' Use the qwen_worker MCP managed handoff: call qwen_handoff_prepare with exactly '
+                + json.dumps(request) + ', then qwen_handoff_run (profile non-thinking, job_timeout_seconds '
+                + str(args.job_timeout_seconds) + '), inspect the patch, call qwen_handoff_apply with the '
+                'returned patch SHA, and run the target acceptance command.'
+            )
+            if virdim:
+                prompt += ' Stop and report any infrastructure error without retrying or taking over.'
+            else:
+                prompt += ' If delegation fails, you may take over; report all failures and interventions.'
         else:
             prompt = common + ' Solve the task yourself directly, without using Qwen or delegating.'
-        server = REPO / 'qwen_worker_server.py'
-        py = Path(sys.executable) if virdim else REPO / '.venv/bin/python'
-        env = {'QWEN_BASE_URL': 'http://127.0.0.1:8000/v1', 'QWEN_MODEL': MANIFEST['worker_model']}
-        if client == 'claude':
-            config = {'mcpServers': {'qwen_worker': {'type': 'stdio', 'command': str(py), 'args': [str(server)], 'env': env}}}
-            cmd = ['claude', '-p', '--model', MANIFEST['client_models'][client], '--effort', 'medium', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', json.dumps(config), '--output-format', 'stream-json', '--verbose', prompt, '--allowedTools', 'Read', 'Edit', 'Write', 'Bash', 'mcp__qwen_worker__qwen_handoff_prepare', 'mcp__qwen_worker__qwen_handoff_run', 'mcp__qwen_worker__qwen_handoff_apply']
-        else:
-            cmd = ['codex', 'exec', '--ignore-user-config', '--ephemeral', '-s', 'workspace-write', '-m', MANIFEST['client_models'][client], '-c', 'model_reasoning_effort="medium"', '-c', 'mcp_servers.qwen_worker.command='+json.dumps(str(py)), '-c', 'mcp_servers.qwen_worker.args=['+json.dumps(str(server))+']', '-c', 'mcp_servers.qwen_worker.tool_timeout_sec=300']
-            for name, value in env.items():
-                cmd += ['-c', 'mcp_servers.qwen_worker.env.'+name+'='+json.dumps(value)]
-            cmd += ['--json', '--skip-git-repo-check', prompt]
-        code, client_time, stdout, stderr = call(cmd, target, 420)
+        cmd = client_command(
+            client, arm, models[client], worker, worker_model, args.mcp_tool_timeout_seconds, prompt
+        )
+        code, client_time, stdout, stderr = call(cmd, target, args.client_timeout_seconds)
         (output / 'events.jsonl').write_text(stdout)
         (output / 'client.stderr').write_text(stderr)
         current_fixture = target / fixture_path
@@ -268,7 +366,9 @@ def main():
                 before[name], after, fromfile='a/' + name, tofile='b/' + name
             ))
         (output / 'target.patch').write_text(''.join(patch))
-        result = {'trial_id': args.results.name + '/' + trial, 'client': client, 'arm': arm, 'task_class': task.get('class', 'single-file behavior fix'), 'model_requested': MANIFEST['client_models'][client], 'client_exit': code, 'client_seconds': round(client_time, 3), 'total_seconds_including_independent_target_test': round(elapsed, 3), 'baseline_exit': baseline[0], 'accepted': final[0] == 0, 'target_test_exit': final[0], 'upper_usage': usage(stdout, client), 'worker_usage': worker_usage(stdout), 'target': str(target), 'acceptance_test_unchanged': fixture_unchanged, 'note': 'empty worker list means no linked worker result; do not infer usage from quota'}
+        result = {'trial_id': args.results.name + '/' + trial, 'client': client, 'arm': arm, 'task_class': task.get('class', 'single-file behavior fix'), 'model_requested': models[client], 'client_exit': code, 'client_seconds': round(client_time, 3), 'total_seconds_including_independent_target_test': round(elapsed, 3), 'baseline_exit': baseline[0], 'accepted': final[0] == 0, 'target_test_exit': final[0], 'upper_usage': usage(stdout, client), 'worker_usage': worker_usage(stdout), 'target': str(target), 'acceptance_test_unchanged': fixture_unchanged, 'note': 'empty worker list means no linked worker result; do not infer usage from quota'}
+        if arm == 'qwen':
+            result.update(worker_model_requested=worker_model, worker_checkout_head=worker_head)
         if not virdim:
             source_lib, target_lib = source / 'lib', target / 'lib'
             paths = {str(p.relative_to(source)) for p in source_lib.rglob('*') if p.is_file()}
