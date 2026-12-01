@@ -146,12 +146,14 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
         "read_only",
         "allowed_commands",
         "validation_commands",
+        "post_edit_commands",
         "validation_read_paths",
         "validation_output_paths",
         "validation_failure",
         "max_actions",
         "profile",
         "resume",
+        "job_timeout_seconds",
     }
     unknown = sorted(set(request) - allowed)
     if unknown:
@@ -207,6 +209,14 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
                 MAX_COMMAND_CHARS,
             ),
             (
+                "post_edit_commands",
+                MAX_VALIDATION_COMMANDS,
+                "TOO_MANY_VALIDATION_COMMANDS",
+                "command",
+                MAX_COMMAND_BYTES,
+                MAX_COMMAND_CHARS,
+            ),
+            (
                 "validation_output_paths",
                 MAX_VALIDATION_OUTPUT_PATHS,
                 "TOO_MANY_VALIDATION_OUTPUT_PATHS",
@@ -245,10 +255,9 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
         raise RequestError(str(exc)) from exc
     except ValueError as exc:
         raise RequestError(str(exc)) from exc
-    if "validation_commands" in request and any(
-        not item.strip() for item in request["validation_commands"]
-    ):
-        raise RequestError("validation_commands must not contain empty strings")
+    for field in ("validation_commands", "post_edit_commands"):
+        if field in request and any(not item.strip() for item in request[field]):
+            raise RequestError(f"{field} must not contain empty strings")
     if "max_actions" in request and (
         isinstance(request["max_actions"], bool)
         or not isinstance(request["max_actions"], int)
@@ -258,6 +267,12 @@ def _parse_json_request(raw: bytes) -> dict[str, Any]:
         raise RequestError("unknown profile")
     if "resume" in request and not isinstance(request["resume"], bool):
         raise RequestError("resume must be a boolean")
+    if "job_timeout_seconds" in request and (
+        isinstance(request["job_timeout_seconds"], bool)
+        or not isinstance(request["job_timeout_seconds"], (int, float))
+        or not 0 < request["job_timeout_seconds"] <= 3600
+    ):
+        raise RequestError("job_timeout_seconds must be greater than 0 and at most 3600")
     request.setdefault("profile", DEFAULT_PROFILE)
     request.setdefault("resume", False)
     return request
@@ -271,8 +286,13 @@ def _flag_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sandbox", required=True)
     parser.add_argument("--allow", action="append", required=True)
     parser.add_argument("--read-only", action="append", default=[])
-    parser.add_argument("--allow-command", action="append", default=[])
-    parser.add_argument("--validation-command", action="append", default=[])
+    parser.add_argument("--allow-command", action="append", default=[], help="allow a model-selected command")
+    parser.add_argument("--validation-command", action="append", default=[], help="require a host validation command; independent of --allow-command")
+    post_edit = parser.add_mutually_exclusive_group()
+    post_edit.add_argument("--post-edit-command", action="append", default=None,
+                           help="host check after each edit; may be repeated")
+    post_edit.add_argument("--no-post-edit-validation", action="store_true",
+                           help="disable checks between edits")
     parser.add_argument("--validation-read-path", action="append", default=[])
     parser.add_argument("--validation-output-path", action="append", default=[])
     task_group = parser.add_mutually_exclusive_group(required=True)
@@ -280,6 +300,7 @@ def _flag_parser() -> argparse.ArgumentParser:
     task_group.add_argument("--task-file")
     parser.add_argument("--validation-failure")
     parser.add_argument("--max-actions", type=int, default=30)
+    parser.add_argument("--job-timeout-seconds", type=float, default=900)
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -302,6 +323,7 @@ def _precheck_flag_arguments(arguments: list[str]) -> None:
             MAX_VALIDATION_COMMANDS,
             "TOO_MANY_VALIDATION_COMMANDS",
         ),
+        "--post-edit-command": (MAX_VALIDATION_COMMANDS, "TOO_MANY_VALIDATION_COMMANDS"),
         "--validation-output-path": (
             MAX_VALIDATION_OUTPUT_PATHS,
             "TOO_MANY_VALIDATION_OUTPUT_PATHS",
@@ -328,6 +350,8 @@ def _precheck_flag_arguments(arguments: list[str]) -> None:
 def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
     _precheck_flag_arguments(arguments)
     parsed = _flag_parser().parse_args(arguments)
+    if not 0 < parsed.job_timeout_seconds <= 3600:
+        raise RequestError("job_timeout_seconds must be greater than 0 and at most 3600")
     task = parsed.task if parsed.task is not None else _read_task_file(parsed.task_file)
     _validate_task(task)
     try:
@@ -374,6 +398,15 @@ def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
             max_bytes=MAX_COMMAND_BYTES,
             max_chars=MAX_COMMAND_CHARS,
         )
+        post_edit_commands = (
+            validate_string_list(
+                parsed.post_edit_command, field="post_edit_commands",
+                max_items=MAX_VALIDATION_COMMANDS,
+                count_code="TOO_MANY_VALIDATION_COMMANDS", item_kind="command",
+                max_bytes=MAX_COMMAND_BYTES, max_chars=MAX_COMMAND_CHARS,
+            ) if parsed.post_edit_command is not None else
+            ([] if parsed.no_post_edit_validation else None)
+        )
         validation_output_paths = validate_string_list(
             parsed.validation_output_path,
             field="validation_output_paths",
@@ -407,6 +440,8 @@ def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
         raise RequestError(str(exc)) from exc
     if any(not command.strip() for command in validation_commands):
         raise RequestError("validation_commands must not contain empty strings")
+    if post_edit_commands is not None and any(not command.strip() for command in post_edit_commands):
+        raise RequestError("post_edit_commands must not contain empty strings")
     request = {
         "task": task,
         "sandbox": parsed.sandbox,
@@ -414,12 +449,14 @@ def _request_from_flags(arguments: list[str]) -> dict[str, Any]:
         "read_only": read_only,
         "allowed_commands": allowed_commands,
         "validation_commands": validation_commands,
+        "post_edit_commands": post_edit_commands,
         "validation_read_paths": validation_read_paths,
         "validation_output_paths": validation_output_paths,
         "validation_failure": validation_failure,
         "max_actions": parsed.max_actions,
         "profile": parsed.profile,
         "resume": parsed.resume,
+        "job_timeout_seconds": parsed.job_timeout_seconds,
     }
     try:
         return ensure_request_budget(request)
@@ -443,11 +480,13 @@ async def _run(arguments: list[str]) -> dict[str, Any]:
         read_only=request.get("read_only"),
         allowed_commands=request.get("allowed_commands"),
         validation_commands=request.get("validation_commands"),
+        post_edit_commands=request.get("post_edit_commands"),
         validation_read_paths=request.get("validation_read_paths"),
         validation_output_paths=request.get("validation_output_paths"),
         validation_failure=request.get("validation_failure"),
         max_actions=request.get("max_actions", 30),
         resume=request.get("resume", False),
+        job_timeout_seconds=request.get("job_timeout_seconds", 900),
     )
 
 

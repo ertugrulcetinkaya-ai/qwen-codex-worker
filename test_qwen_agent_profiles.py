@@ -1,70 +1,24 @@
 """Tests for qwen_agent_profiles adapter."""
 
 import asyncio
-import json
 import subprocess
 import sys
 import tempfile
-import time
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-# Provide a minimal qwen_agent stub so the adapter module can import.
-_qa = types.ModuleType("qwen_agent")
-
-
-class _Generation:
-    def __init__(self, text="", reasoning_content=None):
-        self.text = text
-        self.reasoning_content = reasoning_content
-
-
-_qa._Generation = _Generation
-
-
-async def _parse_agent_stream(response, *, started, attempts, http_status):
-    content_parts = []
-    reasoning_parts = []
-    async for chunk in response.aiter_bytes():
-        line = chunk.decode("utf-8", errors="ignore") if isinstance(chunk, bytes) else chunk
-        for piece in line.split("\n"):
-            piece = piece.strip()
-            if not piece.startswith("data:"):
-                continue
-            payload = piece[len("data:"):].strip()
-            if payload == "[DONE]":
-                continue
-            try:
-                obj = json.loads(payload)
-            except Exception:
-                continue
-            choices = obj.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
-            if "content" in delta:
-                content_parts.append(delta["content"])
-            if "reasoning_content" in delta:
-                reasoning_parts.append(delta["reasoning_content"])
-    return _Generation(text="".join(content_parts), reasoning_content="".join(reasoning_parts))
-
-
-def _parse_action(text):
-    return json.loads(text)
-
-
-_qa._parse_agent_stream = _parse_agent_stream
-_qa.parse_action = _parse_action
-_qa.run_qwen_agent = AsyncMock()
-
-sys.modules.setdefault("qwen_agent", _qa)
-
-import qwen_agent_profiles as profiles  # noqa: E402
+import qwen_agent_profiles as profiles
 
 
 class TestNormalizeProfile(unittest.TestCase):
+    def test_adapter_uses_real_agent_module(self):
+        self.assertEqual(
+            Path(profiles.qwen_agent.__file__).resolve(),
+            Path(__file__).resolve().with_name("qwen_agent.py"),
+        )
+        self.assertTrue(hasattr(profiles.qwen_agent, "MAX_AGENT_HISTORY_CHARS"))
+
     def test_canonical_names(self):
         self.assertEqual(profiles.normalize_profile("non-thinking"), "non-thinking")
         self.assertEqual(profiles.normalize_profile("thinking"), "thinking")
@@ -345,94 +299,31 @@ class TestProfileSandboxIsolation(unittest.TestCase):
         next_run.assert_not_awaited()
         self.assertEqual(self.sentinel.read_bytes(), b"unchanged sentinel\n")
 
-
-class TestParseActionProtocolErrors(unittest.TestCase):
-    def setUp(self):
-        profiles._install_wrappers()
-
-    def tearDown(self):
-        token = profiles._metrics_var.set(None)
-        profiles._metrics_var.reset(token)
-
-    def test_parse_action_failure_increments(self):
-        metrics = {
-            "start_time": time.monotonic(),
-            "first_token_ms": None,
-            "reasoning_valid": True,
-            "reasoning_sum": 0,
-            "reasoning_call_count": 0,
-            "protocol_errors": 0,
-        }
-        token = profiles._metrics_var.set(metrics)
-        try:
-            with self.assertRaises(Exception):
-                profiles.qwen_agent.parse_action("invalid json {{{")
-            self.assertEqual(metrics["protocol_errors"], 1)
-        finally:
-            profiles._metrics_var.reset(token)
+    def test_resume_keeps_bound_profile_and_rejects_a_change(self):
+        self._invoke("non-thinking")
+        runner = AsyncMock(return_value=self._result())
+        with patch.object(profiles.qwen_agent, "run_qwen_agent", new=runner):
+            asyncio.run(profiles.run_qwen_agent_profile(
+                profile="non-thinking", sandbox=str(self.sandbox), resume=True
+            ))
+            self.assertTrue(runner.await_args.kwargs["resume"])
+            self.assertEqual(runner.await_args.kwargs["profile"], "non-thinking")
+            with self.assertRaisesRegex(ValueError, "clean, separate sandbox"):
+                asyncio.run(profiles.run_qwen_agent_profile(
+                    profile="thinking", sandbox=str(self.sandbox), resume=True
+                ))
+            runner.assert_awaited_once()
 
 
-class TestReasoningNotFedToParser(unittest.TestCase):
-    """reasoning_content must never enter parse_action; only delta.content."""
-
-    def setUp(self):
-        profiles._install_wrappers()
-
-    def tearDown(self):
-        token = profiles._metrics_var.set(None)
-        profiles._metrics_var.reset(token)
-
-    def test_reasoning_text_not_parsed(self):
-        reasoning_text = "This is just thinking, not JSON {{{"
-        action_json = json.dumps(
-            {"action": "grep", "query": "hello", "paths": ["src"]}
-        )
-
-        reasoning_delta = {"choices": [{"delta": {"reasoning_content": reasoning_text}}]}
-        content_delta = {"choices": [{"delta": {"content": action_json}}]}
-
-        events = [
-            ("data: " + json.dumps(reasoning_delta) + "\n\n").encode(),
-            ("data: " + json.dumps(content_delta) + "\n\n").encode(),
-            b'data: [DONE]\n\n',
-        ]
-
-        async def fake_aiter_bytes():
-            for e in events:
-                yield e
-
-        response = MagicMock()
-        response.aiter_bytes = fake_aiter_bytes
-
-        metrics = {
-            "start_time": time.monotonic(),
-            "first_token_ms": None,
-            "reasoning_valid": True,
-            "reasoning_sum": 0,
-            "reasoning_call_count": 0,
-            "protocol_errors": 0,
-        }
-
-        token = profiles._metrics_var.set(metrics)
-        try:
-            generation = asyncio.run(
-                profiles.qwen_agent._parse_agent_stream(
-                    response,
-                    started=time.monotonic(),
-                    attempts=1,
-                    http_status=200,
-                )
-            )
-        finally:
-            profiles._metrics_var.reset(token)
-
-        self.assertEqual(generation.text, action_json)
-        self.assertNotIn(reasoning_text, generation.text)
-
-        parsed = profiles.qwen_agent.parse_action(generation.text)
-        self.assertEqual(
-            parsed, {"action": "grep", "query": "hello", "paths": ["src"]}
-        )
+class TestProfileIsolation(unittest.TestCase):
+    def test_profile_adapter_does_not_replace_agent_functions(self):
+        original = profiles.qwen_agent.parse_action
+        result = MagicMock()
+        result.as_dict.return_value = {}
+        with patch.object(profiles.qwen_agent, "run_qwen_agent", new=AsyncMock(return_value=result)) as runner:
+            asyncio.run(profiles.run_qwen_agent_profile(profile="thinking"))
+        self.assertIs(profiles.qwen_agent.parse_action, original)
+        self.assertEqual(runner.await_args.kwargs["profile"], "thinking")
 
 
 if __name__ == "__main__":

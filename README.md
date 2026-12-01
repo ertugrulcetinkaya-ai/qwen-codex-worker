@@ -115,15 +115,14 @@ recovery.
 
 Run the agent with an explicit disposable sandbox and writable allowlist:
 
-`@sh
+```sh
 qwen-agent \
   --sandbox /tmp/qwen-agent/weather-tracker/WT-001 \
   --allow mobile/App.tsx \
   --allow mobile/src/components/LocationControls.tsx \
-  --allow-command "python -m unittest" \
   --validation-command "python -m unittest" \
   --task-file /tmp/qwen-agent/weather-tracker/WT-001/task.txt
-`
+```
 
 `--task-file` reads bounded UTF-8 task text without shell interpolation. The
 short `--task` form remains available for small tasks; JSON stdin and
@@ -152,23 +151,27 @@ write authorization. `grep` accepts files up to 4 MB and caps each search at
 
 The JSON stdin form supports repair in the same existing sandbox:
 
-`json
+```json
 {
   "task": "Fix the current validation failure in the existing sandbox.",
   "sandbox": "/tmp/qwen-agent/weather-tracker/WT-001",
   "allow": ["mobile/App.tsx"],
   "allowed_commands": ["python -m unittest"],
   "validation_commands": ["python -m unittest"],
+  "post_edit_commands": ["python -m compileall -q src"],
   "validation_read_paths": ["src", "tests"],
   "validation_output_paths": [".dart_tool", "build"],
   "validation_failure": "TypeScript reports an unused import.",
   "max_actions": 30
 }
-`
+```
 
-`validation_commands` is an explicit host-validation contract. Each command
-must also be present as the same exact argv in `allowed_commands`; it passes
-the existing command parser and command sandbox. When the model says `done`,
+`validation_commands` is an explicit host-validation contract and is independent
+of `allowed_commands`. A command listed only in `validation_commands` (or only
+with `--validation-command` in flag mode) can be run by the host, not by the
+model. Existing requests listing the same command in both lists remain valid:
+the model may run it with model permissions, and the host runs it with validation
+permissions. Both paths use the command parser and sandbox. When the model says `done`,
 that means only that it has finished editing. With no required validation
 commands the result is `status="done", validated=false`. With required
 commands, the host runs them sequentially after `done`; only when all return
@@ -178,12 +181,41 @@ sandbox, with at most three validation rounds. A subsequent `done` after any
 successful `replace` or `write` mutation runs the required validation again;
 model-selected `run` results are never treated as proof of completion.
 
+Each job has a 900-second default wall-clock budget. Override it with MCP or
+JSON `job_timeout_seconds`, or CLI `--job-timeout-seconds`; the accepted range
+is greater than zero and at most 3600 seconds. A timed-out result has
+`status="timed_out"`, `task_id`, `last_stage`, and `resumable`. Normal results
+also include those three fields. Cancellation uses the MCP cancellation
+protocol; after cancellation, `qwen_agent_status` can report the latest job's
+ID, status, last stage and resumability from the same server process. Status is
+in memory, not a durable cross-process job record. `resumable` means a final
+validation contract was configured and cleanup did not report a failure;
+resume still requires the caller to provide the sandbox and validation commands.
+The timeout triggers cancellation and waits for subprocess termination and any
+rollback, so cleanup can extend the elapsed time beyond the budget. A nonblocking
+lock on the sandbox directory rejects concurrent jobs from separate processes;
+the lock is held until cleanup finishes and is released on process exit.
+
+`post_edit_commands` selects optional host checks after each successful mutation;
+they use the same parser and host sandbox as final checks, but cannot establish
+final acceptance. Omit the field (or use `null` in MCP) to preserve the legacy
+behavior of running `validation_commands` after every mutation. Set it to `[]`
+to skip intermediate checks, or supply a separate list of quick commands. In
+flag mode use repeatable `--post-edit-command "..."` or
+`--no-post-edit-validation`; omitting both preserves the legacy default. A
+nonempty intermediate list requires nonempty final `validation_commands`.
+Final checks always run on the last file state when the model finishes. An
+empty final list never yields `validated`; an ordinary validation-free CLI run
+continues to return `status="done", validated=false`, while `--resume` requires
+at least one final command. A successful model-selected command cannot clear a
+failed host check or the record of an edit that failed an intermediate check.
+
 Commands use the macOS `sandbox-exec` backend fail-closed when it is available.
 Model-selected `run` commands can read only the declared readable scopes and
 trusted runtime paths, write only declared writable scopes, have network access
 denied, cannot access `.env*` or configured secret basenames, and receive a
 per-invocation scratch directory for temporary state. Host validation commands
-use the same parser and exact argv allowlist. When `validation_read_paths` is
+use the same parser and the host's `validation_commands` list. When `validation_read_paths` is
 provided, they can read only those paths; otherwise, they use the model's
 declared readable scopes (`allow` and `read_only`). They write only to the
 explicitly declared `validation_output_paths` directories for generated build
@@ -209,10 +241,15 @@ cache.
 
 Agent model context is deterministic and character-bounded: it keeps the stable
 task/scopes context, metadata-only filesystem state, and at most six recent
-interactions within a 200,000-character message budget. Repeated complete reads
+interactions within a 200,000-character budget that also reserves 16,384
+characters for output (four characters per configured output token). This is a
+conservative character allowance, not an exact model-token count. Pinned-read
+headers and mandatory repair instructions count toward the same budget; older
+context is discarded when necessary, or an explicit budget error is returned
+if required content cannot fit. Repeated complete reads
 reuse exact content when its path and SHA-256 still match. A complete large-file
-read stays pinned outside the rolling conversation window until a successful
-mutation; partial or changed reads are fetched again. Authorization state remains
+read may stay pinned outside the rolling conversation window until a successful
+mutation, subject to the budget; omitted, partial or changed reads are fetched again. Authorization state remains
 host-side in the sandbox agent.
 
 If oMLX rejects a generation with `prefill_memory_exceeded`, the worker retries
@@ -225,6 +262,11 @@ total-token, repeated-action, protocol-error, response-parse-error, and elapsed-
 metrics, including generation request attempts and prefill retries. Token fields
 are `null` when any model response omits that usage field; partial totals are not
 reported as complete.
+`first_token_ms` measures from the beginning of the first generation request,
+including response setup and any request retry. `reasoning_tokens` is `null`
+unless every model response reports a valid reasoning-token count; absent usage
+is never treated as zero. Profile selection is passed explicitly through the
+agent to each request, including after resume.
 Stage diagnostics and failure telemetry go to stderr without printing source
 contents, prompts, task text, validation stdout/stderr, or credentials. The
 worker performs a bounded `/v1/models` preflight before model calls and reports

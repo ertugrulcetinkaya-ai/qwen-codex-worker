@@ -6,11 +6,7 @@ preserving all other request fields. Reasoning content is never fed into the
 action parser; only ordinary delta.content is treated as action JSON.
 """
 
-import asyncio
-import contextvars
 import hashlib
-import importlib
-import json
 import os
 import sqlite3
 import stat
@@ -20,11 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import qwen_agent
-
-try:
-    qwen_worker_server: Any = importlib.import_module("qwen_worker_server")
-except ImportError:  # pragma: no cover - optional at runtime
-    qwen_worker_server = None
 
 # ---------------------------------------------------------------------------
 # Canonical profiles
@@ -231,221 +222,17 @@ def _claim_persistent_profile_binding(key: str, profile: str) -> None:
     finally:
         connection.close()
 
-# ---------------------------------------------------------------------------
-# Per-invocation context
-# ---------------------------------------------------------------------------
-
-_active_profile: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "qwen_agent_profiles.active", default=None
-)
-_metrics_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
-    "qwen_agent_profiles.metrics", default=None
-)
-
-# ---------------------------------------------------------------------------
-# Safe one-time wrappers
-# ---------------------------------------------------------------------------
-
-_WRAPPED = False
-_originals = {}
-
-
-def _install_wrappers():
-    global _WRAPPED
-    if _WRAPPED:
-        return
-
-    original_start = getattr(qwen_agent, "_start_generation_request", None)
-    original_turn = getattr(qwen_agent, "_generate_agent_turn", None)
-    original_parse_stream = getattr(qwen_agent, "_parse_agent_stream", None)
-    original_parse_action = getattr(qwen_agent, "parse_action", None)
-
-    if original_start is not None:
-        def _start_wrapper(*args, **kwargs):
-            active = _active_profile.get()
-            call_args = args
-            if active is not None:
-                applied = False
-                for i, arg in enumerate(args):
-                    if isinstance(arg, dict) and any(
-                        k in arg for k in ("messages", "model")
-                    ):
-                        mutable_args = list(args)
-                        mutable_args[i] = apply_profile_payload(arg, active)
-                        call_args = tuple(mutable_args)
-                        applied = True
-                        break
-                if not applied:
-                    for key, value in kwargs.items():
-                        if isinstance(value, dict) and any(
-                            k in value for k in ("messages", "model")
-                        ):
-                            kwargs[key] = apply_profile_payload(value, active)
-                            break
-            return original_start(*call_args, **kwargs)
-
-        _originals["_start_generation_request"] = original_start
-        qwen_agent._start_generation_request = _start_wrapper
-
-    if original_turn is not None:
-        def _turn_wrapper(*args, **kwargs):
-            return original_turn(*args, **kwargs)
-
-        _originals["_generate_agent_turn"] = original_turn
-        qwen_agent._generate_agent_turn = _turn_wrapper
-
-    if original_parse_stream is not None:
-        async def _parse_stream_wrapper(response, *args, **kwargs):
-            metrics = _metrics_var.get()
-
-            if metrics is not None:
-                original_aiter = getattr(response, "aiter_bytes", None)
-                if original_aiter is not None:
-                    bound = getattr(
-                        qwen_worker_server,
-                        "MAX_SSE_EVENT_BYTES",
-                        1024 * 1024,
-                    ) if qwen_worker_server is not None else 1024 * 1024
-
-                    async def _proxied_aiter():
-                        event_buffer = b""
-                        async for chunk in original_aiter():
-                            if not chunk:
-                                continue
-                            event_buffer += chunk
-                            # Forward every original byte unchanged.
-                            yield chunk
-                            # Process complete SSE events from buffer.
-                            while b"\n\n" in event_buffer:
-                                event_bytes, event_buffer = (
-                                    event_buffer.split(b"\n\n", 1)
-                                )
-                                _process_sse_event(event_bytes, metrics)
-                            # Bound our own event buffer.
-                            if len(event_buffer) > bound:
-                                event_buffer = b""
-
-                    try:
-                        response.aiter_bytes = _proxied_aiter
-                    except Exception:
-                        pass
-
-            return await original_parse_stream(response, *args, **kwargs)
-
-        _originals["_parse_agent_stream"] = original_parse_stream
-        qwen_agent._parse_agent_stream = _parse_stream_wrapper
-
-    if original_parse_action is not None:
-        def _parse_action_wrapper(*args, **kwargs):
-            metrics = _metrics_var.get()
-            try:
-                return original_parse_action(*args, **kwargs)
-            except Exception:
-                if metrics is not None:
-                    metrics["protocol_errors"] += 1
-                raise
-
-        _originals["parse_action"] = original_parse_action
-        qwen_agent.parse_action = _parse_action_wrapper
-
-    _WRAPPED = True
-
-
-def _process_sse_event(event_bytes, metrics):
-    """Inspect a single SSE event for first-token and usage metrics."""
-    try:
-        text = event_bytes.decode("utf-8", errors="replace")
-    except Exception:
-        return
-
-    for line in text.split("\n"):
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload_str = line[5:].strip()
-        if not payload_str or payload_str == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload_str)
-        except Exception:
-            continue
-
-        choices = obj.get("choices")
-        if isinstance(choices, list):
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                delta = choice.get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                content = delta.get("content")
-                reasoning = delta.get("reasoning_content")
-                has_content = isinstance(content, str) and content != ""
-                has_reasoning = isinstance(reasoning, str) and reasoning != ""
-                if (has_content or has_reasoning) and metrics["first_token_ms"] is None:
-                    metrics["first_token_ms"] = (
-                        asyncio.get_running_loop().time() - metrics["start_time"]
-                    ) * 1000.0
-
-        usage = obj.get("usage")
-        if isinstance(usage, dict):
-            details = usage.get("completion_tokens_details")
-            if isinstance(details, dict) and "reasoning_tokens" in details:
-                rt = details["reasoning_tokens"]
-                if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0:
-                    metrics["reasoning_call_count"] += 1
-                    metrics["reasoning_sum"] += rt
-                else:
-                    metrics["reasoning_valid"] = False
-
-# ---------------------------------------------------------------------------
-# Public async entry point
-# ---------------------------------------------------------------------------
-
-
 async def run_qwen_agent_profile(
     profile: str | None = _DEFAULT_PROFILE, **kwargs: Any
 ) -> dict[str, Any]:
-    """Run qwen_agent.run_qwen_agent with a named sampling profile applied.
-
-    Rejects unknown profile names before any network access. Tracks per-invocation
-    metrics (first_token_ms, reasoning_tokens, response_parse_errors) and returns the
-    agent result dict augmented with those metrics.
-    """
-    # Reject unknown profiles before touching the network.
+    """Bind a sandbox to a profile and pass it explicitly to the agent."""
     name = normalize_profile(profile)
     _claim_profile_sandbox(name, kwargs.get("sandbox"))
-
-    _install_wrappers()
-
-    metrics: dict[str, Any] = {
-        "start_time": asyncio.get_running_loop().time(),
-        "first_token_ms": None,
-        "reasoning_valid": True,
-        "reasoning_sum": 0,
-        "reasoning_call_count": 0,
-        "protocol_errors": 0,
-    }
-
-    token_profile = _active_profile.set(name)
-    token_metrics = _metrics_var.set(metrics)
-
-    try:
-        result = await qwen_agent.run_qwen_agent(**kwargs)
-    finally:
-        _active_profile.reset(token_profile)
-        _metrics_var.reset(token_metrics)
-
-    reasoning_tokens = None
-    if metrics["reasoning_valid"] and metrics["reasoning_call_count"] > 0:
-        reasoning_tokens = metrics["reasoning_sum"]
-
+    result = await qwen_agent.run_qwen_agent(profile=name, **kwargs)
     out = result.as_dict()
-    # Preserve the agent's cumulative protocol error total. The profile adapter's
-    # parser wrapper measures a separate subset and must not hide that total.
-    out.setdefault("protocol_errors", 0)
     out["profile"] = name
-    out["first_token_ms"] = metrics["first_token_ms"]
-    out["reasoning_tokens"] = reasoning_tokens
-    out["response_parse_errors"] = metrics["protocol_errors"]
+    out.setdefault("protocol_errors", 0)
+    out.setdefault("first_token_ms", None)
+    out.setdefault("reasoning_tokens", None)
+    out.setdefault("response_parse_errors", 0)
     return out

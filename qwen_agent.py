@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -19,13 +21,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, cast
+from urllib.parse import unquote, urlsplit
 
+import anyio
 import httpx
 
 from qwen_input_limits import (
@@ -102,11 +107,69 @@ MAX_ACTION_TEXT_CHARS = MAX_AGENT_FINAL_CONTENT_CHARS
 MAX_ACTION_TEXT_BYTES = MAX_AGENT_FINAL_CONTENT_BYTES
 MAX_COMMAND_OUTPUT_CHARS = 8_000
 COMMAND_TIMEOUT_SECONDS = 120
+DEFAULT_JOB_TIMEOUT_SECONDS = 900
+MAX_JOB_TIMEOUT_SECONDS = 3600
+
+
+@dataclass
+class JobControl:
+    task_id: str
+    sandbox: str
+    cancel: threading.Event
+    last_stage: str = "PRECHECK"
+    status: str = "running"
+    resumable: bool = False
+    model_calls: int = 0
+    actions: int = 0
+    agent: SandboxAgent | None = None
+
+
+_job_control: contextvars.ContextVar[JobControl | None] = contextvars.ContextVar(
+    "qwen_job_control", default=None
+)
+_job_statuses: dict[str, JobControl] = {}
+_job_statuses_lock = threading.Lock()
+
+
+def get_job_status(sandbox: str | Path) -> dict[str, Any] | None:
+    key = str(Path(sandbox).expanduser().resolve(strict=True))
+    with _job_statuses_lock:
+        job = _job_statuses.get(key)
+        if job is None:
+            return None
+        return {"task_id": job.task_id, "status": job.status,
+                "last_stage": job.last_stage, "resumable": job.resumable}
+
+
+class _CommandCancelled(Exception):
+    pass
+
+
+async def _run_blocking(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Wait for worker cleanup before propagating cancellation or releasing the lock."""
+    job = _job_control.get()
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if job is not None:
+            job.cancel.set()
+        with anyio.CancelScope(shield=True):
+            try:
+                await asyncio.shield(worker)
+            except AgentError as exc:
+                if job is not None and str(exc) != "command cancelled":
+                    job.resumable = False
+            except Exception:
+                if job is not None:
+                    job.resumable = False
+        raise
 MAX_COMMAND_TRACKED_FILES = 1_024
 MAX_COMMAND_TRACKED_BYTES = 8_000_000
 # These limits count Python characters in the model messages, including the
 # system prompt, stable base context, compact state, and recent interactions.
 MAX_AGENT_HISTORY_CHARS = 200_000
+AGENT_OUTPUT_RESERVE_CHARS = MAX_OUTPUT_TOKENS * 4
 MAX_AGENT_BASE_CONTEXT_CHARS = 144_000
 MAX_AGENT_STATE_SUMMARY_CHARS = 8_000
 MAX_AGENT_RECENT_CHARS = 44_000
@@ -174,9 +237,10 @@ assertion or traceback and inspect only the implicated implementation and direct
 dependencies. Do not spend an action rerunning the same known failing check before
 making a relevant edit.
 After the smallest coherent edit, run the most relevant allowlisted test and
-use its exact output to repair failures before done. The host also runs required
-validation commands after each successful file mutation; treat a failed compile
-or test as immediate repair feedback. Return to the implementation file named by
+use its exact output to repair failures before done. The host may run intermediate
+checks after each mutation; treat failures as repair feedback and complete any
+related changes in other files. The host runs required final checks after done.
+Return to the implementation file named by
 the diagnostic, verify the referenced API, and make a targeted correction before
 running that same check again. For multi-file edits, keep callers, declarations,
 tests, and dependencies consistent. Reserve actions for a test, any needed
@@ -364,6 +428,8 @@ class AgentGeneration:
     generation_request_attempts: int = 1
     generation_token_cap: int = MAX_OUTPUT_TOKENS
     prefill_memory_retries: int = 0
+    first_token_ms: int | None = None
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -921,6 +987,7 @@ class AgentConversation:
             "\n".join(
                 [
                     "COMPACT STATE (metadata only; authorization remains host-side):",
+                    "Pinned reads may be omitted for the context budget; reread if absent.",
                     f"actions_completed={self._actions_completed}",
                     f"action_limit={self._max_actions}",
                     f"actions_remaining={max(0, self._max_actions - self._actions_completed)}",
@@ -949,14 +1016,29 @@ class AgentConversation:
             MAX_AGENT_STATE_SUMMARY_CHARS,
         )
 
-    def snapshot(self) -> tuple[list[dict[str, str]], dict[str, int | bool]]:
+    def snapshot(
+        self, *, required_instruction: str | None = None
+    ) -> tuple[list[dict[str, str]], dict[str, int | bool]]:
         messages = [
             {"role": "system", "content": AGENT_SYSTEM_PROMPT},
             {"role": "user", "content": self.base_prompt},
         ]
         state_content = self._state_prompt()
+        instruction_chars = len(required_instruction or "")
+        available = MAX_AGENT_HISTORY_CHARS - AGENT_OUTPUT_RESERVE_CHARS
+        fixed_chars = (
+            sum(len(message["content"]) for message in messages)
+            + len(state_content) + instruction_chars
+        )
+        while self._recent and fixed_chars + sum(item.chars for item in self._recent) > available:
+            self._recent.pop(0)
+            self._dropped_interactions += 1
+            self._history_compacted = True
         recent_chars = sum(item.chars for item in self._recent)
+        if fixed_chars + recent_chars > available:
+            raise AgentError("AGENT_CONTEXT_BUDGET_EXCEEDED: required context and output reserve exceed the limit")
         pinned_read_chars = 0
+        pinned_message_chars = 0
         current_chars = sum(len(message["content"]) for message in messages)
         pinned_messages: list[dict[str, str]] = []
         for path, (sha256, content) in reversed(
@@ -971,14 +1053,16 @@ class AgentConversation:
                 current_chars
                 + len(state_content)
                 + recent_chars
-                + pinned_read_chars
+                + instruction_chars
+                + pinned_message_chars
                 + len(pinned_message)
-                <= MAX_AGENT_HISTORY_CHARS
+                <= available
             ):
                 pinned_messages.append(
                     {"role": "user", "content": pinned_message}
                 )
                 pinned_read_chars += len(content)
+                pinned_message_chars += len(pinned_message)
         messages.extend(reversed(pinned_messages))
         messages.append({"role": "user", "content": state_content})
         for interaction in self._recent:
@@ -988,11 +1072,14 @@ class AgentConversation:
                     {"role": "user", "content": interaction.result_content},
                 ]
             )
-        history_chars = sum(len(message["content"]) for message in messages)
-        if history_chars > MAX_AGENT_HISTORY_CHARS:
-            raise AgentError("agent history budget enforcement failed")
+        if required_instruction is not None:
+            messages.append({"role": "user", "content": required_instruction})
+        joined_messages = "\n".join(message["content"] for message in messages)
+        history_chars = len(joined_messages)
+        if history_chars + AGENT_OUTPUT_RESERVE_CHARS > MAX_AGENT_HISTORY_CHARS:
+            raise AgentError("AGENT_CONTEXT_BUDGET_EXCEEDED: output reserve exceeds the limit")
         ensure_model_input(
-            "\n".join(message["content"] for message in messages),
+            joined_messages + "x" * AGENT_OUTPUT_RESERVE_CHARS,
             field="agent_model_input",
         )
         return messages, {
@@ -1063,8 +1150,6 @@ class ActionProgressGuard:
         elif action_name == "run":
             if result.get("ok") is True:
                 self.discovery_actions = 0
-                self.failure_pending = False
-                self._failed_edit_fingerprints.clear()
             else:
                 # A failed test is useful feedback, but repeating exploration
                 # after it must still consume the bounded no-progress budget.
@@ -1136,6 +1221,7 @@ class CommandAccessPolicy:
     writable_paths: tuple[CommandPathScope, ...]
     scratch_path: Path
     validation: bool
+    loopback: bool = False
 
 
 @dataclass(frozen=True)
@@ -1173,6 +1259,12 @@ class AgentResult:
     post_edit_validation_runs: int = 0
     post_edit_validation_failures: int = 0
     rollback_count: int = 0
+    task_id: str = ""
+    last_stage: str = "DONE"
+    resumable: bool = False
+    first_token_ms: int | None = None
+    reasoning_tokens: int | None = None
+    response_parse_errors: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1201,6 +1293,12 @@ class AgentResult:
             "validation_commands": self.validation_commands,
             "validation_failures": self.validation_failures,
             "validation_rounds": self.validation_rounds,
+            "task_id": self.task_id,
+            "last_stage": self.last_stage,
+            "resumable": self.resumable,
+            "first_token_ms": self.first_token_ms,
+            "reasoning_tokens": self.reasoning_tokens,
+            "response_parse_errors": self.response_parse_errors,
         }
 
 
@@ -1281,11 +1379,15 @@ class SandboxAgent:
         allowed_commands: Iterable[str] = (),
         validation_read_paths: Iterable[str] = (),
         validation_output_paths: Iterable[str] = (),
+        _validation_loopback: bool = False,
     ) -> None:
         root = Path(sandbox).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise AgentError("sandbox must resolve to a directory")
         self.root = root
+        if not isinstance(_validation_loopback, bool):
+            raise AgentError("validation loopback must be a boolean")
+        self._validation_loopback = _validation_loopback
         self.writable_scopes = tuple(
             _declared_scope(root, value) for value in allow
         )
@@ -2002,6 +2104,7 @@ class SandboxAgent:
             ),
             scratch_path=scratch_path,
             validation=validation,
+            loopback=validation and self._validation_loopback,
         )
 
     @staticmethod
@@ -3215,6 +3318,33 @@ def _macos_runtime_paths(executable: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def _flutter_tool_pubspecs(flutter_root: Path) -> tuple[Path, ...]:
+    """Return only Flutter tool dependency metadata within the public pub cache."""
+    config = flutter_root / "packages/flutter_tools/.dart_tool/package_config.json"
+    try:
+        cache = (Path.home() / ".pub-cache/hosted/pub.dev").resolve(strict=True)
+        document = json.loads(read_bounded_file(config, 2_000_000, field="Flutter tool config"))
+        packages = document["packages"]
+        if not isinstance(packages, list) or len(packages) > 256:
+            return ()
+        paths: set[Path] = set()
+        for package in packages:
+            if not isinstance(package, dict) or not isinstance(package.get("rootUri"), str):
+                continue
+            uri = urlsplit(package["rootUri"])
+            if uri.scheme != "file" or uri.netloc:
+                continue
+            root = Path(unquote(uri.path)).resolve(strict=True)
+            if not _within(cache, root):
+                continue
+            pubspec = (root / "pubspec.yaml").resolve(strict=True)
+            if _within(cache, pubspec) and pubspec.name == "pubspec.yaml" and pubspec.is_file():
+                paths.add(pubspec)
+        return tuple(sorted(paths))
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
+
+
 def _macos_sandbox_profile(
     sandbox_root: Path,
     executable: Path,
@@ -3255,6 +3385,12 @@ def _macos_sandbox_profile(
         f"(allow file-write* (subpath {_sbpl_parameter('SCRATCH')}))",
         f"(allow file-read-metadata file-test-existence (path-ancestors {_sbpl_parameter('SCRATCH')}))",
     ]
+    if access_policy.validation and access_policy.loopback:
+        rules.extend([
+            '(allow network-bind (local tcp "localhost:*"))',
+            '(allow network-inbound (local tcp "localhost:*"))',
+            '(allow network-outbound (remote tcp "localhost:*"))',
+        ])
     for access, scopes in (
         ("READABLE", access_policy.readable_paths),
         ("WRITABLE", access_policy.writable_paths),
@@ -3283,6 +3419,12 @@ def _macos_sandbox_profile(
             flutter_sdk_root, flutter_cache_path = flutter_paths
             if flutter_sdk_root not in runtime_paths:
                 runtime_paths.append(flutter_sdk_root)
+            for index, path in enumerate(_flutter_tool_pubspecs(flutter_sdk_root)):
+                name = f"FLUTTER_PUBSPEC_{index}"
+                parameters.append((name, str(path)))
+                parameter = _sbpl_parameter(name)
+                rules.append(f"(allow file-read-metadata file-test-existence (literal {parameter}))")
+                rules.append(f"(allow file-read-metadata file-test-existence (path-ancestors {parameter}))")
     for index, path in enumerate(runtime_paths):
         parameter_name = f"RUNTIME_{index}"
         parameters.append((parameter_name, str(path)))
@@ -3371,6 +3513,9 @@ def _collect_process_output(
     deadline = time.monotonic() + timeout
     try:
         while streams:
+            job = _job_control.get()
+            if job is not None and job.cancel.is_set():
+                raise _CommandCancelled
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
@@ -3383,10 +3528,18 @@ def _collect_process_output(
                     stream.close()
                     continue
                 _tail_buffer(buffers[key.data], data)
-        try:
-            returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError from exc
+        while True:
+            job = _job_control.get()
+            if job is not None and job.cancel.is_set():
+                raise _CommandCancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            try:
+                returncode = process.wait(timeout=min(remaining, 0.1))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     finally:
         selector.close()
     return CommandResult(
@@ -3481,6 +3634,12 @@ class MacOSCommandSandbox(CommandSandbox):
         )
         command_environment = dict(environment)
         command_environment.pop("DEVELOPER_DIR", None)
+        if access_policy.validation and _approved_flutter_sdk_paths(executable, sandbox_root):
+            # Prefer the trusted Homebrew git over Apple's xcrun shim, which
+            # needs writable state outside the command's scratch directory.
+            brew_bin = "/opt/homebrew/bin"
+            if Path(brew_bin, "git").is_file():
+                command_environment["PATH"] = brew_bin + os.pathsep + command_environment["PATH"]
         if developer_directory is not None:
             command_environment["DEVELOPER_DIR"] = str(developer_directory)
         profile, parameters = _macos_sandbox_profile(
@@ -3513,6 +3672,10 @@ class MacOSCommandSandbox(CommandSandbox):
             if result.returncode == 71 and result.stderr.startswith("sandbox-exec:"):
                 raise AgentError("command sandbox setup failed")
             return result
+        except _CommandCancelled as exc:
+            _terminate_process_group(process)
+            _close_process_pipes(process)
+            raise AgentError("command cancelled") from exc
         except TimeoutError as exc:
             _terminate_process_group(process)
             _close_process_pipes(process)
@@ -3687,6 +3850,13 @@ def _diagnostic(
     status: str,
     **metadata: Any,
 ) -> None:
+    job = _job_control.get()
+    if job is not None and stage != "DONE":
+        job.last_stage = stage
+        if isinstance(metadata.get("model_call"), int):
+            job.model_calls = max(job.model_calls, metadata["model_call"])
+        if stage == "ACTION_EXECUTE":
+            job.actions += 1
     fields = [
         f"task_id={_safe_metadata(task_id)}",
         f"sandbox={_safe_metadata(sandbox_name)}",
@@ -3901,6 +4071,9 @@ async def _parse_agent_stream(
     completion_tokens: int | None = None
     prompt_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    first_token_ms: int | None = None
+    reasoning_usage_invalid = False
     finish_reason: Any = None
     done_received = False
     try:
@@ -3920,6 +4093,13 @@ async def _parse_agent_stream(
                 )
             usage = payload.get("usage")
             if isinstance(usage, dict):
+                details = usage.get("completion_tokens_details")
+                if isinstance(details, dict):
+                    count = details.get("reasoning_tokens")
+                    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                        reasoning_tokens = count
+                    elif "reasoning_tokens" in details:
+                        reasoning_usage_invalid = True
                 for field_name in (
                     "prompt_tokens",
                     "completion_tokens",
@@ -3946,6 +4126,13 @@ async def _parse_agent_stream(
                     and usage[name] >= 0
                     for name in ("prompt_tokens", "completion_tokens", "total_tokens")
                 )
+                if isinstance(usage, dict) and isinstance(usage.get("completion_tokens_details"), dict):
+                    reasoning_count = usage["completion_tokens_details"].get("reasoning_tokens")
+                    has_usage = has_usage or (
+                        isinstance(reasoning_count, int)
+                        and not isinstance(reasoning_count, bool)
+                        and reasoning_count >= 0
+                    )
                 metadata_id = payload.get("id")
                 has_chunk_metadata = (
                     isinstance(metadata_id, str)
@@ -3971,6 +4158,11 @@ async def _parse_agent_stream(
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 raise RuntimeError("AGENT_GENERATION_MALFORMED: missing delta")
+            if first_token_ms is None and any(
+                isinstance(delta.get(key), str) and delta[key]
+                for key in ("content", "text", "output_text", "reasoning_content")
+            ):
+                first_token_ms = _elapsed_ms(started)
             if "content" in delta:
                 text, final_content_chars, final_content_bytes = _bounded_stream_text(
                     delta["content"],
@@ -4095,6 +4287,8 @@ async def _parse_agent_stream(
         prompt_tokens=prompt_tokens,
         total_tokens=total_tokens,
         response_format_warning=response_format_warning,
+        first_token_ms=first_token_ms,
+        reasoning_tokens=None if reasoning_usage_invalid else reasoning_tokens,
     )
 
 
@@ -4107,8 +4301,11 @@ async def _generate_agent_turn(
     require_edit: bool = False,
     editable_file_paths: Iterable[str] | None = None,
     repair_read_path: str | None = None,
+    profile: str = "non-thinking",
     sleep: Any = asyncio.sleep,
 ) -> AgentGeneration:
+    from qwen_agent_profiles import apply_profile_payload
+
     started = time.monotonic()
     response_format = (
         _edit_response_format_for_paths(
@@ -4127,7 +4324,7 @@ async def _generate_agent_turn(
                 response, attempts = await _start_generation_request(
                     client,
                     f"{base_url}/chat/completions",
-                    json={
+                    json=apply_profile_payload({
                         "model": model,
                         "messages": messages,
                         "max_tokens": token_cap,
@@ -4139,7 +4336,7 @@ async def _generate_agent_turn(
                         "response_format": response_format,
                         "stream": True,
                         "stream_options": {"include_usage": True},
-                    },
+                    }, profile),
                     error_prefix="AGENT_GENERATION",
                     sleep=sleep,
                 )
@@ -4277,13 +4474,125 @@ async def run_qwen_agent(
     read_only: list[str] | None = None,
     allowed_commands: list[str] | None = None,
     validation_commands: list[str] | None = None,
+    post_edit_commands: list[str] | None = None,
     validation_read_paths: list[str] | None = None,
     validation_output_paths: list[str] | None = None,
     validation_failure: str | None = None,
     max_actions: int = MAX_AGENT_ACTIONS,
     resume: bool = False,
+    job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS,
+    profile: str = "non-thinking",
+    _on_validated: Callable[[], Any] | None = None,
+    _validation_loopback: bool = False,
 ) -> AgentResult:
-    task_id = _task_id()
+    from qwen_agent_profiles import normalize_profile
+
+    profile = normalize_profile(profile)
+    if (isinstance(job_timeout_seconds, bool)
+            or not isinstance(job_timeout_seconds, (int, float))
+            or not 0 < job_timeout_seconds <= MAX_JOB_TIMEOUT_SECONDS):
+        raise AgentError("job_timeout_seconds must be greater than 0 and at most 3600")
+    started = time.monotonic()
+    # Preserve request-limit validation before touching the filesystem or lock.
+    _validate_agent_request_inputs(
+        task, sandbox, allow, read_only if read_only is not None else [],
+        allowed_commands if allowed_commands is not None else [],
+        validation_commands if validation_commands is not None else [],
+        validation_read_paths if validation_read_paths is not None else [],
+        validation_output_paths if validation_output_paths is not None else [],
+        validation_failure,
+    )
+    if post_edit_commands is not None:
+        validate_string_list(
+            _request_list(post_edit_commands, "post_edit_commands"),
+            field="post_edit_commands", max_items=MAX_VALIDATION_COMMANDS,
+            count_code="TOO_MANY_VALIDATION_COMMANDS", item_kind="command",
+            max_bytes=MAX_COMMAND_BYTES, max_chars=MAX_COMMAND_CHARS,
+        )
+    if isinstance(max_actions, bool) or not isinstance(max_actions, int) or not 1 <= max_actions <= 100:
+        raise AgentError("max_actions must be an integer between 1 and 100")
+    if not isinstance(resume, bool):
+        raise AgentError("resume must be a boolean")
+    root = Path(sandbox).expanduser().resolve(strict=True)
+    descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise AgentError("sandbox is already in use") from exc
+        job = JobControl(_task_id(), str(root), threading.Event())
+        with _job_statuses_lock:
+            _job_statuses[job.sandbox] = job
+        token = _job_control.set(job)
+        try:
+            try:
+                remaining = job_timeout_seconds - (time.monotonic() - started)
+                deadline = asyncio.timeout(max(0, remaining))
+                async with deadline:
+                    result = await _run_qwen_agent_impl(
+                        task, root, allow, read_only=read_only,
+                        allowed_commands=allowed_commands,
+                        validation_commands=validation_commands,
+                        post_edit_commands=post_edit_commands,
+                        validation_read_paths=validation_read_paths,
+                        validation_output_paths=validation_output_paths,
+                        validation_failure=validation_failure,
+                        max_actions=max_actions, resume=resume, profile=profile,
+                        _validation_loopback=_validation_loopback,
+                    )
+                    if result.validated and result.status == "validated" and _on_validated is not None:
+                        await _run_blocking(_on_validated)
+                job.status = result.status
+                return replace(result, task_id=job.task_id, last_stage=job.last_stage,
+                               resumable=job.resumable)
+            except TimeoutError:
+                if not deadline.expired():
+                    job.status = "failed"
+                    raise
+                job.status = "timed_out"
+                return AgentResult(
+                    status="timed_out", actions=job.actions,
+                    files_changed=sorted(job.agent.changed_paths) if job.agent else [],
+                    model_calls=job.model_calls,
+                    completion_tokens=None, reasoning_chars=0,
+                    elapsed_ms=_elapsed_ms(started),
+                    read_bytes=job.agent.read_bytes if job.agent else 0,
+                    write_bytes=job.agent.write_bytes if job.agent else 0,
+                    task_id=job.task_id, last_stage=job.last_stage,
+                    resumable=job.resumable,
+                )
+            except asyncio.CancelledError:
+                job.cancel.set()
+                job.status = "cancelled"
+                raise
+            except Exception:
+                job.status = "failed"
+                raise
+        finally:
+            _job_control.reset(token)
+    finally:
+        os.close(descriptor)
+
+
+async def _run_qwen_agent_impl(
+    task: str,
+    sandbox: str | Path,
+    allow: list[str],
+    *,
+    read_only: list[str] | None = None,
+    allowed_commands: list[str] | None = None,
+    validation_commands: list[str] | None = None,
+    post_edit_commands: list[str] | None = None,
+    validation_read_paths: list[str] | None = None,
+    validation_output_paths: list[str] | None = None,
+    validation_failure: str | None = None,
+    max_actions: int = MAX_AGENT_ACTIONS,
+    resume: bool = False,
+    profile: str = "non-thinking",
+    _validation_loopback: bool = False,
+) -> AgentResult:
+    job = _job_control.get()
+    task_id = job.task_id if job is not None else _task_id()
     sandbox_name = "sandbox"
     started = time.monotonic()
     current_stage = "PRECHECK"
@@ -4291,6 +4600,9 @@ async def run_qwen_agent(
     prompt_token_counts: list[int | None] = []
     completion_token_counts: list[int | None] = []
     total_token_counts: list[int | None] = []
+    reasoning_token_counts: list[int | None] = []
+    first_token_ms: int | None = None
+    response_parse_errors = 0
     reasoning_chars = 0
     response_format_warnings = 0
     generation_request_attempts = 0
@@ -4310,6 +4622,9 @@ async def run_qwen_agent(
                 completion_token_counts, model_calls
             ),
             "total_tokens": _aggregate_token_count(total_token_counts, model_calls),
+            "reasoning_tokens": _aggregate_token_count(reasoning_token_counts, model_calls),
+            "first_token_ms": first_token_ms,
+            "response_parse_errors": response_parse_errors,
             "response_format_warnings": response_format_warnings,
             "generation_request_attempts": generation_request_attempts,
             "prefill_memory_retries": prefill_memory_retries,
@@ -4339,6 +4654,15 @@ async def run_qwen_agent(
             else [],
             validation_failure,
         )
+        post_edit_values = None if post_edit_commands is None else validate_string_list(
+            _request_list(post_edit_commands, "post_edit_commands"),
+            field="post_edit_commands",
+            max_items=MAX_VALIDATION_COMMANDS,
+            count_code="TOO_MANY_VALIDATION_COMMANDS",
+            item_kind="command",
+            max_bytes=MAX_COMMAND_BYTES,
+            max_chars=MAX_COMMAND_CHARS,
+        )
         if isinstance(max_actions, bool) or not isinstance(max_actions, int):
             raise AgentError("max_actions must be an integer")
         if not 1 <= max_actions <= 100:
@@ -4353,6 +4677,7 @@ async def run_qwen_agent(
                 "read_only": read_only_values,
                 "allowed_commands": allowed_command_values,
                 "validation_commands": validation_command_values,
+                "post_edit_commands": post_edit_values,
                 "validation_read_paths": validation_read_values,
                 "validation_output_paths": validation_output_values,
                 "validation_failure": validation_failure,
@@ -4370,7 +4695,10 @@ async def run_qwen_agent(
             allowed_commands=allowed_command_values,
             validation_read_paths=validation_read_values,
             validation_output_paths=validation_output_values,
+            _validation_loopback=_validation_loopback,
         )
+        if job is not None:
+            job.agent = agent
         _diagnostic(
             task_id,
             sandbox_name,
@@ -4379,17 +4707,23 @@ async def run_qwen_agent(
             writable_scopes=len(allow),
             read_only_scopes=len(read_only_values),
         )
-        validation_policy = ValidationPolicy.from_commands(
-            validation_command_values
+        validation_policy = ValidationPolicy.from_commands(validation_command_values)
+        post_edit_policy = ValidationPolicy.from_commands(
+            validation_command_values if post_edit_values is None else post_edit_values
         )
+        if post_edit_policy.commands and not validation_policy.commands:
+            raise AgentError("post-edit commands require a final validation command")
         if (validation_read_values or validation_output_values) and not validation_policy.commands:
             raise AgentError(
                 "validation read/output paths require a validation command"
             )
         if resume and not validation_policy.commands:
             raise AgentError("resume requires at least one host validation command")
+        if job is not None:
+            job.resumable = bool(validation_policy.commands)
         validation_state = ValidationState()
         validation_runner = ValidationRunner(agent, validation_policy)
+        post_edit_runner = ValidationRunner(agent, post_edit_policy)
         validation_round_limit = MAX_VALIDATION_ROUNDS + int(resume)
         if resume:
             _diagnostic(
@@ -4412,7 +4746,7 @@ async def run_qwen_agent(
                     returncode=validation_result.returncode,
                 )
 
-            resume_results = validation_runner.run(
+            resume_results = await _run_blocking(validation_runner.run,
                 on_result=report_resume_validation
             )
             validation_state.start_round(validation_round_limit)
@@ -4539,7 +4873,6 @@ async def run_qwen_agent(
             for action_number in range(1, max_actions + 1):
                 model_calls += 1
                 current_stage = "MODEL_REQUEST"
-                messages, history_stats = conversation.snapshot()
                 writable_paths = [
                     scope for scope, _is_directory in agent.writable_scopes
                 ]
@@ -4571,6 +4904,7 @@ async def run_qwen_agent(
                         >= repair_discovery_limit
                     )
                 )
+                edit_instruction = None
                 if require_edit:
                     if exact_writable_files is not None:
                         target_scope_instruction = (
@@ -4619,14 +4953,7 @@ async def run_qwen_agent(
                     edit_instruction = (
                         f"{edit_instruction}\n{target_scope_instruction}"
                     )
-                    messages.append({"role": "user", "content": edit_instruction})
-                    history_chars = sum(len(message["content"]) for message in messages)
-                    if history_chars > MAX_AGENT_HISTORY_CHARS:
-                        raise AgentError("agent history budget enforcement failed")
-                    ensure_model_input(
-                        "\n".join(message["content"] for message in messages),
-                        field="agent_model_input",
-                    )
+                messages, history_stats = conversation.snapshot(required_instruction=edit_instruction)
                 _diagnostic(
                     task_id,
                     sandbox_name,
@@ -4638,7 +4965,7 @@ async def run_qwen_agent(
                 )
                 if require_edit:
                     edit_generation_options: dict[str, Any] = {
-                        "require_edit": True
+                        "require_edit": True, "profile": profile
                     }
                     if exact_writable_files is not None:
                         edit_generation_options["editable_file_paths"] = (
@@ -4657,7 +4984,7 @@ async def run_qwen_agent(
                     )
                 else:
                     generation = await _generate_agent_turn(
-                        client, base_url, model, messages
+                        client, base_url, model, messages, profile=profile
                     )
                 _diagnostic(
                     task_id,
@@ -4670,6 +4997,9 @@ async def run_qwen_agent(
                 prompt_token_counts.append(generation.prompt_tokens)
                 completion_token_counts.append(generation.completion_tokens)
                 total_token_counts.append(generation.total_tokens)
+                reasoning_token_counts.append(generation.reasoning_tokens)
+                if first_token_ms is None:
+                    first_token_ms = generation.first_token_ms
                 response_format_warnings += int(generation.response_format_warning)
                 generation_request_attempts += generation.generation_request_attempts
                 prefill_memory_retries += generation.prefill_memory_retries
@@ -4699,7 +5029,11 @@ async def run_qwen_agent(
 
                 current_stage = "ACTION_PARSE"
                 try:
-                    action = parse_action(generation.text)
+                    try:
+                        action = parse_action(generation.text)
+                    except AgentError:
+                        response_parse_errors += 1
+                        raise
                     repair_read_allowed = (
                         pending_repair_read_path is not None
                         and action.get("action") == "read"
@@ -4820,7 +5154,7 @@ async def run_qwen_agent(
                     )
                 else:
                     try:
-                        result = agent.execute(action)
+                        result = await _run_blocking(agent.execute, action)
                     except AgentError as exc:
                         _diagnostic(
                             task_id,
@@ -4913,7 +5247,7 @@ async def run_qwen_agent(
                 )
                 if mutation_occurred:
                     validation_state.mark_mutation(agent.mutation_generation)
-                    if validation_policy.commands:
+                    if post_edit_policy.commands:
                         post_edit_validation_runs += 1
 
                         def report_post_edit_validation(
@@ -4930,7 +5264,7 @@ async def run_qwen_agent(
                                 mutation_generation=agent.mutation_generation,
                             )
 
-                        post_edit_results = validation_runner.run(
+                        post_edit_results = await _run_blocking(post_edit_runner.run,
                             on_result=report_post_edit_validation
                         )
                         post_edit_passed = validation_state.finish_post_edit_check(
@@ -5142,7 +5476,7 @@ async def run_qwen_agent(
                             returncode=validation_result.returncode,
                         )
 
-                    validation_results = validation_runner.run(
+                    validation_results = await _run_blocking(validation_runner.run,
                         on_result=report_validation_command
                     )
                     if validation_state.finish_round(

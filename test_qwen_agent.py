@@ -591,20 +591,31 @@ class SandboxActionTests(unittest.TestCase):
             str(self.root / "config" / "secrets.json"), re.compile(pattern)
         )
         self.assertNotRegex(str(self.root / "example.txt"), re.compile(pattern))
-        self.assertIn(
-            '(deny file-read* (regex (string-append "^"', profile
-        )
-        self.assertIn(
-            '(deny file-write* (regex (string-append "^"', profile
-        )
+        self.assertIn('(deny file-read* (regex (string-append "^"', profile)
+        self.assertIn('(deny file-write* (regex (string-append "^"', profile)
+        self.assertNotIn('(allow file-write* (subpath (param "SANDBOX_ROOT")))', profile)
         self.assertNotIn(
-            '(allow file-write* (subpath (param "SANDBOX_ROOT")))', profile
-        )
-        self.assertNotIn(
-            '(allow file-read* file-map-executable (subpath (param "SANDBOX_ROOT")))',
-            profile,
+            '(allow file-read* file-map-executable (subpath (param "SANDBOX_ROOT")))', profile
         )
         self.assertIn(("SCRATCH", str(scratch)), parameters)
+
+    def test_flutter_pubspec_allowance_is_validation_metadata_only(self):
+        metadata_path = self.root / "cache" / "pubspec.yaml"
+        sdk = self.root / "sdk"
+        with mock.patch("qwen_agent._approved_flutter_sdk_paths", return_value=(sdk, sdk / "cache")), \
+             mock.patch("qwen_agent._flutter_tool_pubspecs", return_value=(metadata_path,)):
+            host_policy = qwen_agent.CommandAccessPolicy((), (), self.root, True)
+            model_policy = qwen_agent.CommandAccessPolicy((), (), self.root, False)
+            host, parameters = qwen_agent._macos_sandbox_profile(
+                self.root, Path(sys.executable).resolve(), host_policy
+            )
+            model, _ = qwen_agent._macos_sandbox_profile(
+                self.root, Path(sys.executable).resolve(), model_policy
+            )
+        self.assertIn(("FLUTTER_PUBSPEC_0", str(metadata_path)), parameters)
+        self.assertIn('(allow file-read-metadata file-test-existence (literal (param "FLUTTER_PUBSPEC_0")))', host)
+        self.assertNotIn('(allow file-read* (literal (param "FLUTTER_PUBSPEC_0")))', host)
+        self.assertNotIn("FLUTTER_PUBSPEC_0", model)
 
     def test_model_command_mutations_are_accounted_once(self):
         generated = self.root / "generated"
@@ -1752,6 +1763,44 @@ for name, path, write in [
         with self.assertRaises(socket.timeout):
             listener.accept()
 
+    def test_loopback_opt_in_is_host_only_and_external_network_stays_denied(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        command = self._python_command(
+            "import socket\n"
+            f"s=socket.create_connection(('127.0.0.1',{port}),timeout=2)\n"
+            "s.close()\n"
+            "try:\n"
+            " socket.create_connection(('203.0.113.1',443),timeout=1)\n"
+            " print('EXTERNAL_ALLOWED')\n"
+            "except OSError:\n"
+            " print('EXTERNAL_DENIED')\n"
+            "try:\n"
+            " u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+            " u.sendto(b'x',('127.0.0.1',12345))\n"
+            " print('UDP_ALLOWED')\n"
+            "except OSError:\n"
+            " print('UDP_DENIED')\n"
+        )
+        agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command],
+                             _validation_loopback=True)
+        model = agent.execute({"action": "run", "command": command})
+        self.assertFalse(model["ok"], model)
+        host = agent.run_validation_command(qwen_agent._parse_command(command))
+        self.assertTrue(host["ok"], host)
+        self.assertIn("EXTERNAL_DENIED", host["stdout"])
+        self.assertNotIn("EXTERNAL_ALLOWED", host["stdout"])
+        self.assertIn("UDP_DENIED", host["stdout"])
+        listener.settimeout(1)
+        connection, _ = listener.accept()
+        connection.close()
+        listener.settimeout(0.1)
+        with self.assertRaises(socket.timeout):
+            listener.accept()
+
     def test_command_output_is_bounded(self):
         result, _agent = self._run_python(
             "import sys; print('o'*100000); print('e'*100000, file=sys.stderr)"
@@ -1778,6 +1827,40 @@ for name, path, write in [
                 self._run_python(code)
         time.sleep(1.0)
         self.assertFalse(late_file.exists())
+
+    def test_cancelled_model_command_rolls_back_writable_files(self):
+        async def exercise():
+            path = self.root / "input.txt"
+            code = (
+                "from pathlib import Path; import time\n"
+                "Path('input.txt').write_text('changed')\n"
+                "time.sleep(60)\n"
+            )
+            command = self._python_command(code)
+            agent = SandboxAgent(self.root, ["input.txt"], allowed_commands=[command])
+            job = qwen_agent.JobControl("test", str(self.root), __import__("threading").Event())
+            job.resumable = True
+            token = qwen_agent._job_control.set(job)
+            try:
+                task = asyncio.create_task(qwen_agent._run_blocking(
+                    agent.execute, {"action": "run", "command": command}
+                ))
+                for _ in range(100):
+                    if path.read_text() == "changed":
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    self.fail("model command did not mutate the file")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(path.read_text(), "inside sentinel\n")
+                self.assertGreater(agent.rollback_count, 0)
+                self.assertTrue(job.resumable)
+            finally:
+                qwen_agent._job_control.reset(token)
+
+        asyncio.run(exercise())
 
 
 class AgentProtocolTests(unittest.TestCase):
@@ -1910,6 +1993,10 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(
             guard.observe(action, result, mutation_occurred=True), 0
         )
+        self.assertTrue(guard.failure_pending)
+        self.assertTrue(guard.is_previously_failed_edit(action))
+        guard.observe({"action": "run", "command": "git diff"},
+                      {"ok": True, "action": "run"}, mutation_occurred=False)
         self.assertTrue(guard.failure_pending)
         self.assertTrue(guard.is_previously_failed_edit(action))
         self.assertFalse(
@@ -2095,6 +2182,34 @@ class AgentProtocolTests(unittest.TestCase):
 
 
 class AgentConversationTests(unittest.TestCase):
+    def test_budget_includes_each_pinned_header_repair_and_output_reserve(self):
+        conversation = self.make_conversation()
+        conversation.base_prompt = "task"
+        conversation._pinned_reads = {
+            "one.py": ("a" * 64, "A" * 200),
+            "two.py": ("b" * 64, "B" * 200),
+        }
+        conversation._recent = [
+            qwen_agent.AgentInteraction("previous", "X" * 900, "metadata")
+        ]
+        instruction = "REPAIR_REQUIRED " + "r" * 250
+        with mock.patch.object(qwen_agent, "AGENT_SYSTEM_PROMPT", "system"), \
+             mock.patch.object(qwen_agent, "MAX_AGENT_HISTORY_CHARS", 1400), \
+             mock.patch.object(qwen_agent, "AGENT_OUTPUT_RESERVE_CHARS", 200):
+            messages, stats = conversation.snapshot(required_instruction=instruction)
+        self.assertEqual(messages[-1]["content"], instruction)
+        self.assertLessEqual(stats["history_chars"] + 200, 1400)
+        self.assertTrue(stats["history_compacted"])
+        self.assertEqual(stats["history_dropped_interactions"], 1)
+        pinned = [item["content"] for item in messages if item["content"].startswith("PINNED")]
+        self.assertEqual(len(pinned), 1)
+
+    def test_required_repair_too_large_fails_with_budget_error(self):
+        conversation = self.make_conversation()
+        with mock.patch.object(qwen_agent, "MAX_AGENT_HISTORY_CHARS", 200):
+            with self.assertRaisesRegex(AgentError, "AGENT_CONTEXT_BUDGET_EXCEEDED"):
+                conversation.snapshot(required_instruction="required")
+
     def make_conversation(self, validation_failure=None):
         return AgentConversation(
             "implement the requested change",
@@ -2737,6 +2852,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         *,
         allowed_commands=None,
         validation_commands=None,
+        post_edit_commands=None,
         max_actions=10,
         capture_messages=None,
         capture_edit_modes=None,
@@ -2781,6 +2897,7 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
                     ["example.txt"],
                     allowed_commands=allowed_commands,
                     validation_commands=validation_commands,
+                    post_edit_commands=post_edit_commands,
                     max_actions=max_actions,
                     resume=resume,
                 )
@@ -2797,6 +2914,79 @@ class AgentValidationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.validation_commands, 0)
         self.assertEqual(result.validation_rounds, 0)
         self.assertEqual(fake_sandbox.calls, [])
+
+        empty, sandbox = await self.invoke(
+            [{"action": "done", "summary": "finished"}], [],
+            validation_commands=[], post_edit_commands=[],
+        )
+        self.assertEqual(empty.status, "done")
+        self.assertFalse(empty.validated)
+        self.assertEqual(sandbox.calls, [])
+
+    async def test_two_file_repair_uses_fast_checks_and_final_state(self):
+        actions = [
+            {"action": "replace", "path": "first.py", "old": "old", "new": "new"},
+            {"action": "replace", "path": "second.py", "old": "old", "new": "new"},
+            {"action": "done", "summary": "complete"},
+        ]
+        seen = []
+
+        class CheckingSandbox:
+            def run(self, argv, **kwargs):
+                root = kwargs["sandbox_root"]
+                state = (root.joinpath("first.py").read_text(),
+                         root.joinpath("second.py").read_text())
+                seen.append((argv[1], state, kwargs["access_policy"].validation))
+                passed = state == ("new", "new")
+                return qwen_agent.CommandResult(0 if passed else 1, "", "incomplete")
+
+        async def turn(*_args, **_kwargs):
+            return self.generation(actions.pop(0))
+
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("first.py", "second.py"):
+                Path(directory, name).write_text("old", encoding="utf-8")
+            with mock.patch("qwen_agent._preflight", new=_fake_preflight), \
+                 mock.patch("qwen_agent._generate_agent_turn", new=turn), \
+                 mock.patch("qwen_agent._discover_command_sandbox", return_value=CheckingSandbox()):
+                result = await run_qwen_agent(
+                    "update both", directory, ["first.py", "second.py"],
+                    post_edit_commands=["git diff"], validation_commands=["git status"],
+                )
+        self.assertTrue(result.validated)
+        self.assertEqual(seen, [
+            ("diff", ("new", "old"), True),
+            ("diff", ("new", "new"), True),
+            ("status", ("new", "new"), True),
+        ])
+        self.assertEqual(result.post_edit_validation_failures, 1)
+
+    async def test_fast_pass_does_not_override_final_failure(self):
+        messages = []
+        with self.assertRaisesRegex(RuntimeError, "AGENT_ACTION_LIMIT"):
+            await self.invoke(
+                [{"action": "replace", "path": "example.txt", "old": "bad", "new": "good"},
+                 {"action": "done", "summary": "finished"}],
+                [(0, "quick pass", ""), (1, "final failure", "")],
+                post_edit_commands=["git diff"], validation_commands=["git status"],
+                max_actions=2, capture_messages=messages,
+            )
+        self.assertEqual([call[0][1] for call in self.last_fake_sandbox.calls], ["diff", "status"])
+
+    async def test_empty_post_edit_list_skips_intermediate_checks(self):
+        result, sandbox = await self.invoke(
+            [{"action": "replace", "path": "example.txt", "old": "bad", "new": "good"},
+             {"action": "done", "summary": "finished"}],
+            [(0, "final pass", "")], post_edit_commands=[],
+            validation_commands=["git status"],
+        )
+        self.assertTrue(result.validated)
+        self.assertEqual(result.post_edit_validation_runs, 0)
+        self.assertEqual(len(sandbox.calls), 1)
+
+    async def test_quick_checks_without_final_checks_are_rejected(self):
+        with self.assertRaisesRegex(AgentError, "require a final validation"):
+            await self.invoke([], [], post_edit_commands=["git diff"], validation_commands=[])
 
     async def test_done_with_required_validation_passes_as_validated(self):
         result, fake_sandbox = await self.invoke(
@@ -3450,6 +3640,24 @@ class AgentValidationCliContractTests(unittest.TestCase):
         request.update(updates)
         return request
 
+    def test_job_timeout_cli_contract(self):
+        request = qwen_agent_cli._parse_json_request(
+            json.dumps(self.request(job_timeout_seconds=2.5)).encode("utf-8")
+        )
+        self.assertEqual(request["job_timeout_seconds"], 2.5)
+        for value in (0, -1, 3601, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                qwen_agent_cli.RequestError, "job_timeout_seconds"
+            ):
+                qwen_agent_cli._parse_json_request(
+                    json.dumps(self.request(job_timeout_seconds=value)).encode("utf-8")
+                )
+        flags = qwen_agent_cli._request_from_flags([
+            "--sandbox", "/tmp/sandbox", "--allow", "example.txt", "--task", "verify",
+            "--job-timeout-seconds", "4",
+        ])
+        self.assertEqual(flags["job_timeout_seconds"], 4)
+
     def test_json_request_parses_validation_commands_strictly(self):
         request = qwen_agent_cli._parse_json_request(
             json.dumps(self.request()).encode("utf-8")
@@ -3459,6 +3667,18 @@ class AgentValidationCliContractTests(unittest.TestCase):
             request["validation_output_paths"], [".dart_tool", "build"]
         )
         self.assertEqual(request["validation_read_paths"], ["src", "tests"])
+        host_only = qwen_agent_cli._parse_json_request(
+            json.dumps(self.request(allowed_commands=[])).encode("utf-8")
+        )
+        self.assertEqual(host_only["allowed_commands"], [])
+        self.assertEqual(host_only["validation_commands"], ["git diff"])
+        self.assertEqual(qwen_agent_cli._parse_json_request(
+            json.dumps(self.request(post_edit_commands=[])).encode("utf-8")
+        )["post_edit_commands"], [])
+        with self.assertRaisesRegex(qwen_agent_cli.RequestError, "array of strings"):
+            qwen_agent_cli._parse_json_request(
+                json.dumps(self.request(post_edit_commands="git diff")).encode("utf-8")
+            )
 
         with self.assertRaisesRegex(qwen_agent_cli.RequestError, "array of strings"):
             qwen_agent_cli._parse_json_request(
@@ -3537,6 +3757,24 @@ class AgentValidationCliContractTests(unittest.TestCase):
         self.assertEqual(request["validation_read_paths"], ["src", "tests"])
         self.assertTrue(request["resume"])
 
+        host_only = qwen_agent_cli._request_from_flags(
+            ["--sandbox", "/tmp/sandbox", "--allow", "example.txt",
+             "--validation-command", "git diff", "--task", "verify"]
+        )
+        self.assertEqual(host_only["allowed_commands"], [])
+        self.assertEqual(host_only["validation_commands"], ["git diff"])
+        quick = qwen_agent_cli._request_from_flags(
+            ["--sandbox", "/tmp/sandbox", "--allow", "example.txt", "--task", "verify",
+             "--validation-command", "git status", "--post-edit-command", "git diff"]
+        )
+        self.assertEqual(quick["post_edit_commands"], ["git diff"])
+        disabled = qwen_agent_cli._request_from_flags(
+            ["--sandbox", "/tmp/sandbox", "--allow", "example.txt", "--task", "verify",
+             "--validation-command", "git status", "--no-post-edit-validation"]
+        )
+        self.assertEqual(disabled["post_edit_commands"], [])
+        self.assertIsNone(host_only["post_edit_commands"])
+
         with self.assertRaisesRegex(qwen_agent_cli.RequestError, "empty strings"):
             qwen_agent_cli._request_from_flags(
                 [
@@ -3604,6 +3842,50 @@ class AgentValidationCliContractTests(unittest.TestCase):
 
 @mock.patch("qwen_agent._omlx_api_headers", new=lambda: {})
 class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fragmented_lf_and_crlf_have_equal_metrics(self):
+        action = '{"action":"done","summary":"ok"}'
+        events = [
+            {"choices": [{"delta": {"reasoning_content": "think"}}]},
+            {"choices": [{"delta": {"content": action}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"completion_tokens_details": {"reasoning_tokens": 4}}},
+        ]
+        observed = []
+        for newline in (b"\n", b"\r\n"):
+            body = (newline + newline).join(b"data: " + json.dumps(event).encode() for event in events)
+            body += newline + newline + b"data: [DONE]" + newline + newline
+            response = httpx.Response(200, stream=_ChunkedStream(
+                [body[index:index + 3] for index in range(0, len(body), 3)]
+            ))
+            try:
+                result = await _parse_agent_stream(
+                    response, started=time.monotonic() - 0.25, attempts=1, http_status=200
+                )
+            finally:
+                await response.aclose()
+            self.assertGreaterEqual(result.first_token_ms, 250)
+            self.assertIsNone(result.prompt_tokens)
+            self.assertIsNone(result.completion_tokens)
+            self.assertIsNone(result.total_tokens)
+            observed.append((result.text, result.reasoning_chars, result.reasoning_tokens,
+                             result.event_count))
+        self.assertEqual(observed[0], observed[1])
+        self.assertEqual(observed[0][:3], (action, 5, 4))
+
+    async def test_thinking_profile_is_applied_to_actual_request(self):
+        async def handler(request):
+            await asyncio.sleep(0.05)
+            body = json.loads(request.content)
+            self.assertEqual(body["chat_template_kwargs"]["enable_thinking"], True)
+            self.assertEqual(body["temperature"], 1.0)
+            return _sse_response({"choices": [{"delta": {
+                "content": '{"action":"done","summary":"ok"}'}, "finish_reason": "stop"}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await _generate_agent_turn(
+                client, "http://qwen.test/v1", DEFAULT_MODEL,
+                [{"role": "user", "content": "task"}], profile="thinking"
+            )
+        self.assertIsNone(result.reasoning_tokens)
+        self.assertGreaterEqual(result.first_token_ms, 50)
     def setUp(self):
         self.endpoint_environment = mock.patch.dict(
             "os.environ",
@@ -3665,7 +3947,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
         sizes = []
         stderr = io.StringIO()
 
-        async def fake_turn(_client, _base, _model, messages):
+        async def fake_turn(_client, _base, _model, messages, **_kwargs):
             sizes.append(sum(len(item["content"]) for item in messages))
             return AgentGeneration(
                 json.dumps(
@@ -4282,7 +4564,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
                 client_options.append(dict(kwargs))
                 super().__init__(*args, **kwargs)
 
-        async def fake_turn(_client, _base, _model, messages):
+        async def fake_turn(_client, _base, _model, messages, **_kwargs):
             captured_messages.append(messages)
             return AgentGeneration(
                 '{"action":"done","summary":"finished"}', 2, 0, 1
@@ -4382,7 +4664,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             generations = iter(
                 [
-                    AgentGeneration("not json", 2, 0, 1),
+                    AgentGeneration("not json", 2, 0, 1, reasoning_tokens=5, first_token_ms=12),
                     AgentGeneration(
                         '{"action":"done","summary":"corrected"}', 2, 0, 1
                     ),
@@ -4390,7 +4672,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
             )
             captured_messages = []
 
-            async def fake_turn(_client, _base, _model, messages):
+            async def fake_turn(_client, _base, _model, messages, **_kwargs):
                 captured_messages.append(list(messages))
                 return next(generations)
 
@@ -4406,11 +4688,14 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
                     max_actions=3,
                 )
             self.assertEqual(result.status, "done")
+            self.assertEqual(result.response_parse_errors, 1)
+            self.assertEqual(result.first_token_ms, 12)
+            self.assertIsNone(result.reasoning_tokens)
             self.assertIn("valid JSON", captured_messages[1][-1]["content"])
 
     async def test_done_returns_concise_status(self):
         with tempfile.TemporaryDirectory() as directory:
-            async def fake_turn(*_args):
+            async def fake_turn(*_args, **_kwargs):
                 return AgentGeneration(
                     '{"action":"done","summary":"finished"}', 3, 0, 1
                 )
@@ -4462,7 +4747,7 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
                 ]
             )
 
-            async def fake_turn(*_args):
+            async def fake_turn(*_args, **_kwargs):
                 return next(generations)
 
             with mock.patch(
@@ -4501,12 +4786,12 @@ class AgentTransportTests(unittest.IsolatedAsyncioTestCase):
                 ]
             )
 
-            async def first_turn(*_args):
+            async def first_turn(*_args, **_kwargs):
                 return next(generations)
 
             repair_messages = []
 
-            async def done_turn(_client, _base, _model, messages):
+            async def done_turn(_client, _base, _model, messages, **_kwargs):
                 repair_messages.append(messages)
                 return AgentGeneration(
                     '{"action":"done","summary":"repair complete"}', 2, 0, 1
