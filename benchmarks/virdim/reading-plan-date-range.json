@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "repository": "https://github.com/ertugrulcetinkaya-ai/virdim",
+  "revision": "6d454acf56ecdf42b3622a2c1b9e2d08702541f9",
+  "flutter": "3.47.4",
+  "id": "reading-plan-date-range",
+  "class": "medium",
+  "instruction": "IstanbulCalendar.dateKey yalnız 0001–9999 sivil yıllarını biçimlendirsin ve dışarıdaki yıl için RangeError versin. Saf akıllı okuma planı önizleme üreticisi, başlangıç geçerli olsa bile son gün 9999-12-31 sonrasına taşarsa bölümlendirmeden önce FormatException versin. Son desteklenen güne tam biten ve normal tarih aralıklarını koru. Kalıcı plan modeli, depolama ve kullanıcı verisi akışına dokunma.",
+  "selection_reason": "Takvim biçimlendirmesi ile önizleme üreticisinin aralık doğrulaması ayrı dosyalarda. Modelin tarih alanı, katalog ve ağırlık girdileri ile mevcut plan/takvim testleri birlikte okunur.",
+  "write_paths": [
+    "lib/core/services/istanbul_calendar.dart",
+    "lib/core/services/smart_reading_plan.dart"
+  ],
+  "read_paths": [
+    "lib/core/data/risale_catalog.dart",
+    "lib/core/models/reading_models.dart",
+    "lib/core/services/risale_reading_weight.dart",
+    "test/core/services/istanbul_calendar_test.dart",
+    "test/core/services/smart_reading_plan_test.dart"
+  ],
+  "validation_loopback": true,
+  "acceptance": {
+    "fixture": "tasks/reading_plan_date_range_test.dart",
+    "target": "test/managed_handoff_benchmark/reading_plan_date_range_test.dart",
+    "sha256": "ac908578cf7c352fa150a8ea1ee722095fe8907162cf26ac5224036e0d2549be",
+    "argv": [
+      "flutter",
+      "test",
+      "--no-pub",
+      "--reporter",
+      "expanded",
+      "test/managed_handoff_benchmark/reading_plan_date_range_test.dart"
+    ],
+    "baseline": {
+      "exit": 1,
+      "markers": [
+        "civil date formatter rejects years outside the date key domain [E]",
+        "Expected: throws <Instance of 'RangeError'>",
+        "reading preview rejects dates beyond year 9999 as invalid input [E]",
+        "Expected: throws <Instance of 'FormatException'>",
+        "Actual: <Closure: () => SmartReadingPlanPreview>"
+      ]
+    }
+  }
+}

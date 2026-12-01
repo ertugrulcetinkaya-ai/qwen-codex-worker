@@ -1,0 +1,16 @@
+00:00 +0: loading /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/reading_day_whitespace_test.dart
+00:00 +0: ordinary whitespace and supplementary characters keep their counts
+00:00 +1: Unicode NEXT LINE counts only as a token separator
+00:00 +1 -1: Unicode NEXT LINE counts only as a token separator [E]
+  Expected: <2>
+    Actual: <6>
+  visible characters
+
+  package:matcher                                                       expect
+  package:flutter_test/src/widget_tester.dart 473:18                    expect
+  test/managed_handoff_benchmark/reading_day_whitespace_test.dart 15:5  main.<fn>
+
+00:00 +1 -1: Some tests failed.
+
+Failing tests:
+  /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/reading_day_whitespace_test.dart: Unicode NEXT LINE counts only as a token separator

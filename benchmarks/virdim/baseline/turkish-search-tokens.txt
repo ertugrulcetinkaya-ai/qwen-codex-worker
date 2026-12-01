@@ -1,0 +1,29 @@
+00:00 +0: loading /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/turkish_search_tokens_test.dart
+00:00 +0: Turkish search normalizes canonically equivalent lettering
+00:00 +0 -1: Turkish search normalizes canonically equivalent lettering [E]
+  Expected: 'iğne'
+    Actual: 'ı̇ğne'
+     Which: is different.
+            Expected: iğne
+              Actual: ı̇ğne
+                      ^
+             Differ at offset 0
+
+  package:matcher                                                      expect
+  package:flutter_test/src/widget_tester.dart 473:18                   expect
+  test/managed_handoff_benchmark/turkish_search_tokens_test.dart 30:5  main.<fn>
+
+00:00 +0 -1: all Turkish query tokens match in any order within one document
+00:00 +0 -2: all Turkish query tokens match in any order within one document [E]
+  Expected: <2>
+    Actual: <0>
+
+  package:matcher                                                      expect
+  package:flutter_test/src/widget_tester.dart 473:18                   expect
+  test/managed_handoff_benchmark/turkish_search_tokens_test.dart 37:5  main.<fn>
+
+00:00 +0 -2: Some tests failed.
+
+Failing tests:
+  /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/turkish_search_tokens_test.dart: Turkish search normalizes canonically equivalent lettering
+  /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/turkish_search_tokens_test.dart: all Turkish query tokens match in any order within one document

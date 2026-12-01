@@ -1,0 +1,27 @@
+00:00 +0: loading /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/reading_plan_date_range_test.dart
+00:00 +0: civil date formatter rejects years outside the date key domain
+00:00 +0 -1: civil date formatter rejects years outside the date key domain [E]
+  Expected: throws <Instance of 'RangeError'>
+    Actual: <Closure: () => String>
+     Which: returned '0000-01-01'
+
+  package:matcher                                                        expect
+  package:flutter_test/src/widget_tester.dart 473:18                     expect
+  test/managed_handoff_benchmark/reading_plan_date_range_test.dart 43:5  main.<fn>
+
+00:00 +0 -1: reading preview rejects dates beyond year 9999 as invalid input
+00:00 +0 -2: reading preview rejects dates beyond year 9999 as invalid input [E]
+  Expected: throws <Instance of 'FormatException'>
+    Actual: <Closure: () => SmartReadingPlanPreview>
+     Which: returned <Instance of 'SmartReadingPlanPreview'>
+
+  package:matcher                                                        expect
+  package:flutter_test/src/widget_tester.dart 473:18                     expect
+  test/managed_handoff_benchmark/reading_plan_date_range_test.dart 48:5  main.<fn>
+
+00:00 +0 -2: reading preview permits a plan ending on the last supported day
+00:00 +1 -2: Some tests failed.
+
+Failing tests:
+  /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/reading_plan_date_range_test.dart: civil date formatter rejects years outside the date key domain
+  /private/tmp/virdim-baseline.dSVFSO/test/managed_handoff_benchmark/reading_plan_date_range_test.dart: reading preview rejects dates beyond year 9999 as invalid input

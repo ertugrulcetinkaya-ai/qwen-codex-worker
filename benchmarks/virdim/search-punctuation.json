@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "repository": "https://github.com/ertugrulcetinkaya-ai/virdim",
+  "revision": "6d454acf56ecdf42b3622a2c1b9e2d08702541f9",
+  "flutter": "3.47.4",
+  "id": "search-punctuation",
+  "instruction": "Türkçe sorguda Arapça virgül (U+060C), noktalı virgül (U+061B) veya soru işareti (U+061F) tek başına Arapça yazı sayılmasın. Noktalama sözcük sınırı olarak aransın, eşleşmenin metni ve konumu korunsun. Gerçek Arapça ve Latin harfleri içeren sorgular desteklenmeyen karma sorgu olarak kalsın.",
+  "selection_reason": "Dil seçimi arama indeksinde, noktalamanın sözcük sınırına çevrilmesi normalleştiricide. Sentetik Risale kataloğu gerçek indeksleme ve sorgulama yolunu sınar.",
+  "write_paths": [
+    "lib/core/services/offline_search_index.dart"
+  ],
+  "read_paths": [
+    "lib/core/services/search_text_normalizer.dart",
+    "lib/core/data/risale_catalog.dart"
+  ],
+  "validation_loopback": true,
+  "acceptance": {
+    "fixture": "tasks/search_punctuation_test.dart",
+    "target": "test/managed_handoff_benchmark/search_punctuation_test.dart",
+    "sha256": "1b9d1673a0993db418dc96b39defdedad6e18dd6a5bd9d98228395682d2512de",
+    "argv": [
+      "flutter",
+      "test",
+      "--no-pub",
+      "--reporter",
+      "expanded",
+      "test/managed_handoff_benchmark/search_punctuation_test.dart"
+    ],
+    "baseline": {
+      "exit": 1,
+      "markers": [
+        "Arabic punctuation alone does not make Turkish queries mixed [E]",
+        "Expected: SearchQueryLanguage:<SearchQueryLanguage.turkish>",
+        "Actual: SearchQueryLanguage:<SearchQueryLanguage.unsupported>"
+      ]
+    }
+  }
+}
