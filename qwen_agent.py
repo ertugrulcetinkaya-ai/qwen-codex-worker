@@ -133,6 +133,16 @@ class JobControl:
     model_calls: int = 0
     actions: int = 0
     agent: SandboxAgent | None = None
+    deadline: asyncio.Timeout | None = None
+
+    def mark_cancelled(self) -> None:
+        self.status = "timed_out" if self.deadline is not None and self.deadline.expired() else "cancelled"
+        self.cancel.set()
+
+    def reported_status(self) -> str:
+        if self.cancel.is_set() and self.status != "timed_out":
+            return "cancelled"
+        return self.status
 
 
 _job_control: contextvars.ContextVar[JobControl | None] = contextvars.ContextVar(
@@ -148,7 +158,7 @@ def get_job_status(sandbox: str | Path) -> dict[str, Any] | None:
         job = _job_statuses.get(key)
         if job is None:
             return None
-        return {"task_id": job.task_id, "status": job.status,
+        return {"task_id": job.task_id, "status": job.reported_status(),
                 "last_stage": job.last_stage, "resumable": job.resumable}
 
 
@@ -164,7 +174,7 @@ async def _run_blocking(function: Callable[..., Any], *args: Any, **kwargs: Any)
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         if job is not None:
-            job.cancel.set()
+            job.mark_cancelled()
         with anyio.CancelScope(shield=True):
             try:
                 await asyncio.shield(worker)
@@ -4723,6 +4733,7 @@ async def run_qwen_agent(
             try:
                 remaining = job_timeout_seconds - (time.monotonic() - started)
                 deadline = asyncio.timeout(max(0, remaining))
+                job.deadline = deadline
                 async with deadline:
                     result = await _run_qwen_agent_impl(
                         task, root, allow, read_only=read_only,
@@ -4765,8 +4776,7 @@ async def run_qwen_agent(
                                      resumable=job.resumable and exc.result.status != "infrastructure_error")
                 raise
             except asyncio.CancelledError:
-                job.cancel.set()
-                job.status = "cancelled"
+                job.mark_cancelled()
                 raise
             except Exception:
                 job.status = "failed"
