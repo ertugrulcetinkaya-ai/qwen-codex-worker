@@ -121,6 +121,10 @@ def run_batch(job, cfg, specs, args):
         try:
             if args.phase == "run":
                 # Preserve reviewed or approved artifacts across repeated start commands.
+                current = previous.get("spec_sha256") == spec["spec_sha256"]
+                if previous.get("patch_sha256") and not current and not args.dry_run:
+                    core.archive_superseded(out, previous)
+                    previous = {}
                 if previous.get("patch_sha256"):
                     result = {"status": previous.get("run_status", "awaiting_review")}
                 else:

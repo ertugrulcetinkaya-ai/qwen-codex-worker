@@ -45,6 +45,9 @@ jobs:
       - name: Run full unittest suite
         run: uv run python -m unittest discover -v
 
+      - name: Run orchestrator tests
+        run: uv run python -m pytest -q tests
+
       - name: Compile source and tests
         run: >-
           uv run python -m compileall -q

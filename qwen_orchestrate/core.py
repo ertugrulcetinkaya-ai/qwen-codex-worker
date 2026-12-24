@@ -100,8 +100,24 @@ def worktree(job, spec, phase, commit, log, branch=None):
     git(["worktree", "add", *args, str(target), commit], repo, log)
     try:
         yield target
-    finally:
+    except BaseException:
         git(["worktree", "remove", "--force", str(target)], repo, log)
+        if branch:
+            # The reviewed patch stays in runs/, so a failed apply can start over.
+            git(["branch", "-D", branch], repo, log)
+        raise
+    git(["worktree", "remove", "--force", str(target)], repo, log)
+
+
+def archive_superseded(out, record):
+    """Keep evidence for an old spec while making room for a new run."""
+    if record.get("pr_url"):
+        raise ValueError("task was already applied; add a new task for further changes")
+    target = out / "superseded" / record["patch_sha256"][:12]
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("patch.diff", "patch.sha256", "result.json", "APPROVED"):
+        if (out / name).exists():
+            os.replace(out / name, target / name)
 
 
 def setup(target, cfg, log):
@@ -144,7 +160,8 @@ def handoff_runner(target, spec, cfg, argv):
     try:
         result = asyncio.run(qwen_handoff.run(job_id, max_actions=spec.get("max_actions", 25)))
         if result.get("state") != "ready" or result.get("validation", {}).get("validated") is not True:
-            raise ValueError("handoff did not validate")
+            status = result.get("validation", {}).get("status", result.get("state"))
+            raise ValueError(f"handoff did not validate: {status}")
         patch = Path(result["patch_path"]).read_bytes()
         if hashlib.sha256(patch).hexdigest() != result["patch_sha256"]:
             raise ValueError("handoff patch digest mismatch")
@@ -183,18 +200,17 @@ def run_task(job, spec, cfg, out, log, *, dry_run=False, handoff=handoff_runner)
                 return {"status": "dry_run", **details}
             try:
                 patch = handoff(target, spec, cfg, argv)
-                changed = apply_index(patch, target, spec, log)
-                acceptance = invoke(argv, target, log)
-                verify_index(target, changed, log)
+                # The handoff already ran acceptance inside its sandbox. Do not execute an
+                # unreviewed patch on the host; apply reruns acceptance after approval.
+                apply_index(patch, target, spec, log)
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 with log.open("a") as stream:
-                    stream.write(f"attempt {attempt}: {type(exc).__name__}\n")
+                    stream.write(f"attempt {attempt}: {type(exc).__name__}: {exc}\n")
                 continue
             sha = hashlib.sha256(patch).hexdigest()
             (out / "patch.diff").write_bytes(patch)
             (out / "patch.sha256").write_text(sha + "\n")
-            return {"status": "awaiting_review", "patch_sha256": sha,
-                    "acceptance_exit": acceptance.returncode, **details}
+            return {"status": "awaiting_review", "patch_sha256": sha, **details}
     return {"status": "qwen_failed", "fallback": "codex_or_claude_code", **details}
 
 

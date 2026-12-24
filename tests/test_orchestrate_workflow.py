@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import subprocess
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from qwen_orchestrate import core
+from qwen_orchestrate import cli, core
 from qwen_orchestrate.adapters import ADAPTERS
 from qwen_orchestrate.cli import main
 
@@ -162,3 +163,72 @@ def test_start_detaches_without_waiting_for_baseline(job_data, monkeypatch):
         time.sleep(0.1)
     else:
         pytest.fail("background phase did not finish")
+
+
+def test_run_does_not_execute_an_unreviewed_patch_on_the_host(job_data, tmp_path):
+    repo, job, cfg, spec, out, _, _ = job_data
+    marker = tmp_path / "marker"
+    (repo / "check.sh").write_text("exit 0\n")
+    git(repo, "add", "check.sh")
+    git(repo, "commit", "-m", "add check")
+    (repo / "check.sh").write_text(f"echo ran > {marker}\n")
+    patch = git(repo, "diff", "--", "check.sh") + b"\n"
+    git(repo, "checkout", "--", "check.sh")
+    spec["write_paths"] = ["check.sh"]
+    spec["acceptance"]["command"] = ("sh", "check.sh")
+    result = core.run_task(job, spec, cfg, out, out / "run.log", handoff=lambda *_: patch)
+    assert result["status"] == "awaiting_review"
+    assert not marker.exists()
+
+
+def test_failed_apply_can_be_started_again(job_data):
+    repo, job, cfg, spec, out, _, _ = job_data
+    patch = change_patch(repo, "value.txt")
+    log = out / "run.log"
+    core.atomic_json(
+        out / "result.json", core.run_task(job, spec, cfg, out, log, handoff=lambda *_: patch),
+    )
+    (out / "APPROVED").write_text(hashlib.sha256(patch).hexdigest())
+    spec["acceptance"]["command"] = ("false",)
+    with pytest.raises(core.CommandFailed):
+        core.apply_task(job, spec, cfg, out, log, publisher=lambda *_: "unused")
+    assert not git(repo, "branch", "--list", "qwen/*")
+    spec["acceptance"]["command"] = ("true",)
+    applied = core.apply_task(job, spec, cfg, out, log, publisher=lambda *_: "https://pr")
+    assert applied["apply_status"] == "applied"
+
+
+def test_changed_spec_archives_the_old_patch_and_runs_again(job_data, monkeypatch):
+    repo, job, _, _, out, path, raw = job_data
+    patches = [change_patch(repo, "value.txt")]
+    monkeypatch.setattr(cli, "preflight", lambda *_, **__: {})
+    original = core.run_task
+    monkeypatch.setattr(core, "run_task", lambda *args, **kwargs: original(
+        *args, **kwargs, handoff=lambda *_: patches[-1]))
+    options = argparse.Namespace(phase="run", dry_run=False)
+    cli.run_batch(*core.load_job(job.parent, job.name), options)
+    first = json.loads((out / "result.json").read_text())
+    (out / "APPROVED").write_text(first["patch_sha256"])
+    raw["task"] = "Change the value differently."
+    core.atomic_json(path, raw)
+    (repo / "value.txt").write_text("newer\n")
+    patches.append(git(repo, "diff", "--", "value.txt") + b"\n")
+    git(repo, "checkout", "--", "value.txt")
+    cli.run_batch(*core.load_job(job.parent, job.name), options)
+    second = json.loads((out / "result.json").read_text())
+    assert second["patch_sha256"] != first["patch_sha256"]
+    assert second["spec_sha256"] != first["spec_sha256"]
+    assert not (out / "APPROVED").exists()
+    archived = out / "superseded" / first["patch_sha256"][:12]
+    assert (archived / "patch.diff").read_bytes() == patches[0]
+    assert (archived / "APPROVED").exists()
+
+
+def test_failed_attempt_logs_its_reason(job_data):
+    _, job, cfg, spec, out, _, _ = job_data
+
+    def handoff(*_):
+        raise ValueError("snapshot is too large")
+
+    core.run_task(job, spec, cfg, out, out / "run.log", handoff=handoff)
+    assert "snapshot is too large" in (out / "run.log").read_text()
