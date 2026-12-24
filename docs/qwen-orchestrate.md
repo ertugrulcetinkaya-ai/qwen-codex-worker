@@ -25,14 +25,17 @@ qwen-orchestrate cleanup --job pilot
 
 After `new-job`, add task IDs to `job.json` and write a spec for each ID.
 A normal run records the baseline exit, then makes at most two handoff attempts.
+Acceptance for a new patch runs only in the managed handoff sandbox at this stage.
 A successful validation writes `patch.diff` and `patch.sha256` and sets
-`awaiting_review`. An exhausted run reports `qwen_failed` and suggests a
+`awaiting_review`. Changing the spec and starting the run again moves the earlier
+patch and approval to `runs/<task>/superseded/` and creates a new patch. An exhausted run reports `qwen_failed` and suggests a
 human-selected fallback in the result. It does not launch that fallback.
 Review the patch and independently check its SHA-256 before writing that value
 to `runs/<task>/APPROVED`. Apply checks the approval, patch and recorded spec
 identity before it creates a branch. Setup and the same acceptance test run in
-the new worktree before commit and push. A publish failure can leave a local
-branch or a pushed branch. The task log shows the last completed command.
+the new worktree before commit and push. A failed apply removes its
+local branch so it can be started again. A publish failure after the push leaves the
+remote branch, which must be deleted before a retry. The task log shows the last completed command.
 Cleanup removes the job's registered worktrees and preserves all review evidence.
 
 `start run --dry-run` performs worktree setup and baseline only. It skips oMLX
